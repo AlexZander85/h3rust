@@ -690,16 +690,81 @@ fn resolve_project_id(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
     Err("No project exists. Create one with create_project first.".to_string())
 }
 
+fn opt_strict_i32(args: &JsonValue, key: &str) -> Result<Option<i32>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    match v.as_i64() {
+        Some(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => Ok(Some(n as i32)),
+        _ => Err(format!("{} must be an integer", key)),
+    }
+}
+
+fn opt_strict_u64(args: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    match v.as_u64() {
+        Some(n) => Ok(Some(n)),
+        None => Err(format!("{} must be a non-negative integer", key)),
+    }
+}
+
+fn opt_strict_i32_list(args: &JsonValue, key: &str) -> Result<Option<Vec<i32>>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{} must be an array of integers", key));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        match item.as_i64() {
+            Some(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => out.push(n as i32),
+            _ => return Err(format!("{}[{}] must be an integer", key, idx)),
+        }
+    }
+    Ok(Some(out))
+}
+
 fn resolve_cut_index(proj: &ProjectData, sess: &McpSession, args: &JsonValue) -> Result<usize, String> {
-    if let Some(cid) = args.get_str("cut_id").filter(|s| !s.trim().is_empty()) {
+    let cid_opt = match args.get("cut_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(s),
+            None => return Err("cut_id must be a non-empty string".to_string()),
+        },
+    };
+    let cnum_opt = opt_strict_i32(args, "cut_number")?;
+    if let (Some(cid), Some(cnum)) = (cid_opt, cnum_opt) {
+        let Some(idx) = proj.cuts.iter().position(|c| c.id == cid) else {
+            return Err(format!("Cut not found: {}", cid));
+        };
+        if proj.cuts[idx].number != cnum {
+            return Err(format!(
+                "Ambiguous cut selector: cut_id '{}' refers to Cut #{}, which conflicts with cut_number={}",
+                cid, proj.cuts[idx].number, cnum
+            ));
+        }
+        return Ok(idx);
+    }
+    if let Some(cid) = cid_opt {
         return proj
             .cuts
             .iter()
             .position(|c| c.id == cid)
             .ok_or_else(|| format!("Cut not found: {}", cid));
     }
-    if let Some(num) = args.get_i64("cut_number") {
-        let n = num as i32;
+    if let Some(n) = cnum_opt {
         return proj
             .cuts
             .iter()
@@ -1845,12 +1910,19 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
 
     let filter_scene = args.get_str("scene_number").map(str::trim).filter(|s| !s.is_empty());
     let filter_adopted = args.get_bool("adopted");
-    let start_cut = args.get_i64("start_cut").map(|n| n as i32);
-    let end_cut = args.get_i64("end_cut").map(|n| n as i32);
-    let cut_numbers: Option<HashSet<i32>> = args
-        .get("cut_numbers")
-        .and_then(JsonValue::as_array)
-        .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
+    let start_cut = match opt_strict_i32(args, "start_cut") {
+        Ok(v) => v,
+        Err(e) => return tool_err(e),
+    };
+    let end_cut = match opt_strict_i32(args, "end_cut") {
+        Ok(v) => v,
+        Err(e) => return tool_err(e),
+    };
+    let cut_numbers_vec = match opt_strict_i32_list(args, "cut_numbers") {
+        Ok(v) => v,
+        Err(e) => return tool_err(e),
+    };
+    let cut_numbers: Option<HashSet<i32>> = cut_numbers_vec.as_ref().map(|v| v.iter().copied().collect());
     let since_ts = if let Some(v) = args.get("since_updated_at").filter(|v| !v.is_null()) {
         match crate::store::parse_timestamp_value(v) {
             Some(ts) => Some(ts),
@@ -1887,12 +1959,30 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
     } else {
         None
     };
-    let req_fields = extract_requested_fields(args);
+    let req_fields = match parse_requested_fields(args) {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
     if let Some(ref fields) = req_fields {
         if let Err(err) = validate_requested_fields(fields, LIST_CUTS_FIELDS, None) {
             return err;
         }
     }
+
+    let existing_numbers: HashSet<i32> = proj.cuts.iter().map(|c| c.number).collect();
+    let missing_cut_numbers: Vec<i32> = cut_numbers_vec
+        .as_ref()
+        .map(|v| {
+            let mut missing: Vec<i32> = v
+                .iter()
+                .copied()
+                .filter(|n| !existing_numbers.contains(n))
+                .collect();
+            missing.sort_unstable();
+            missing.dedup();
+            missing
+        })
+        .unwrap_or_default();
 
     let mut arr = Vec::new();
     for c in &proj.cuts {
@@ -1949,6 +2039,23 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
     );
     m.insert("count".into(), JsonValue::Number(arr.len() as f64));
     m.insert("cuts".into(), JsonValue::Array(arr));
+    if !missing_cut_numbers.is_empty() {
+        m.insert(
+            "missing_cut_numbers".into(),
+            JsonValue::Array(missing_cut_numbers.into_iter().map(|n| JsonValue::Number(n as f64)).collect()),
+        );
+    }
+    if let Some(sr) = since_rev {
+        let deleted: Vec<JsonValue> = proj
+            .deleted_cuts
+            .iter()
+            .filter(|d| d.revision > sr)
+            .map(|d| d.to_json())
+            .collect();
+        if !deleted.is_empty() {
+            m.insert("deleted_cuts".into(), JsonValue::Array(deleted));
+        }
+    }
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -1965,7 +2072,11 @@ fn tool_create_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             Err(e) => return tool_err(e),
         };
         let next_num = proj.cuts.iter().map(|c| c.number).max().map(|m| m + 1).unwrap_or(0);
-        let number = args.get_i64("number").map(|n| n as i32).unwrap_or(next_num);
+        let number = match opt_strict_i32(args, "number") {
+            Ok(Some(n)) => n,
+            Ok(None) => next_num,
+            Err(e) => return tool_err(e),
+        };
         let name = args
             .get_str("name")
             .filter(|s| !s.trim().is_empty())
@@ -2071,8 +2182,10 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     ) {
         return conflict;
     }
-    if let Some(n) = args.get_i64("number") {
-        proj.cuts[idx].number = n as i32;
+    match opt_strict_i32(args, "number") {
+        Ok(Some(n)) => proj.cuts[idx].number = n,
+        Ok(None) => {}
+        Err(e) => return tool_err(e),
     }
     if let Some(name) = args.get_str("name") {
         proj.cuts[idx].name = if name.trim().is_empty() {
@@ -2099,19 +2212,45 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     tool_result(JsonValue::from_obj(m), false)
 }
 
-fn extract_requested_fields(args: &JsonValue) -> Option<Vec<String>> {
-    let arr = args.get("fields")?.as_array()?;
-    let fields: Vec<String> = arr
-        .iter()
-        .filter_map(JsonValue::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if fields.is_empty() {
-        None
-    } else {
-        Some(fields)
+fn parse_requested_fields(args: &JsonValue) -> Result<Option<Vec<String>>, JsonValue> {
+    let Some(v) = args.get("fields") else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
     }
+    let Some(arr) = v.as_array() else {
+        let mut em = JsonValue::obj();
+        em.insert("error".into(), JsonValue::Str("invalid_fields".to_string()));
+        em.insert(
+            "message".into(),
+            JsonValue::Str("fields must be a non-empty array of field name strings".to_string()),
+        );
+        return Err(tool_result(JsonValue::from_obj(em), true));
+    };
+    if arr.is_empty() {
+        let mut em = JsonValue::obj();
+        em.insert("error".into(), JsonValue::Str("invalid_fields".to_string()));
+        em.insert(
+            "message".into(),
+            JsonValue::Str("fields must not be empty; omit fields to return default keys".to_string()),
+        );
+        return Err(tool_result(JsonValue::from_obj(em), true));
+    }
+    let mut fields = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            let mut em = JsonValue::obj();
+            em.insert("error".into(), JsonValue::Str("invalid_fields".to_string()));
+            em.insert(
+                "message".into(),
+                JsonValue::Str(format!("fields[{}] must be a non-empty string", idx)),
+            );
+            return Err(tool_result(JsonValue::from_obj(em), true));
+        };
+        fields.push(s.to_string());
+    }
+    Ok(Some(fields))
 }
 
 fn project_detail_value(proj: &ProjectData, key: &str) -> Option<JsonValue> {
@@ -2194,7 +2333,10 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
-    let req_fields = extract_requested_fields(args);
+    let req_fields = match parse_requested_fields(args) {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
     if let Some(ref fields) = req_fields {
         if let Err(err) = validate_requested_fields(fields, PROJECT_DETAILS_FIELDS, None) {
             return err;
@@ -2412,6 +2554,11 @@ fn tool_project_review_summary(state: &AppState, sid: Option<&str>, args: &JsonV
     let only_with_entries = args.get_bool("only_with_entries").unwrap_or(true);
     let cut_filter = args.get_str("cut_filter").unwrap_or("all");
     let fmt = args.get_str("format").unwrap_or("json");
+    let detail = args.get_str("detail").unwrap_or("summary");
+    let filter_cut_nums = match opt_strict_i32_list(args, "cut_numbers") {
+        Ok(v) => v,
+        Err(e) => return tool_err(e),
+    };
 
     if fmt.eq_ignore_ascii_case("markdown") || fmt.eq_ignore_ascii_case("md") {
         let md = crate::build_review_summary_markdown(
@@ -2425,12 +2572,83 @@ fn tool_project_review_summary(state: &AppState, sid: Option<&str>, args: &JsonV
         );
         let mut m = JsonValue::obj();
         m.insert("project_id".into(), JsonValue::Str(proj.id.clone()));
+        m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
         m.insert("format".into(), JsonValue::Str("markdown".into()));
         m.insert("markdown".into(), JsonValue::Str(md));
         return tool_result(JsonValue::from_obj(m), false);
     }
 
-    let jv = crate::build_review_summary_json(
+    if !detail.eq_ignore_ascii_case("full") && filter_cut_nums.is_none() {
+        let mut sorted_cuts = proj.cuts.clone();
+        sorted_cuts.sort_by_key(|c| c.number);
+        let cut_nums_rn: Vec<JsonValue> = sorted_cuts
+            .iter()
+            .filter(|c| !c.review_notes.trim().is_empty())
+            .map(|c| JsonValue::Number(c.number as f64))
+            .collect();
+        let cut_nums_rev: Vec<JsonValue> = sorted_cuts
+            .iter()
+            .filter(|c| !c.revision_history.trim().is_empty())
+            .map(|c| JsonValue::Number(c.number as f64))
+            .collect();
+        let mut stats = JsonValue::obj();
+        stats.insert("total_cuts".into(), JsonValue::Number(sorted_cuts.len() as f64));
+        stats.insert("cuts_with_revisions".into(), JsonValue::Number(cut_nums_rev.len() as f64));
+        stats.insert("cuts_with_review_notes".into(), JsonValue::Number(cut_nums_rn.len() as f64));
+        stats.insert("script_history_count".into(), JsonValue::Number(proj.script_history.len() as f64));
+        stats.insert("previz_history_count".into(), JsonValue::Number(proj.previz_history.len() as f64));
+        let mut m = JsonValue::obj();
+        m.insert("project_id".into(), JsonValue::Str(proj.id.clone()));
+        m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
+        m.insert("detail".into(), JsonValue::Str("summary".into()));
+        m.insert("name".into(), JsonValue::Str(proj.name.clone()));
+        m.insert("work_title".into(), JsonValue::Str(proj.work_title.clone()));
+        m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(proj.updated_at)));
+        m.insert("stats".into(), JsonValue::from_obj(stats));
+        if include_script_history {
+            m.insert(
+                "script_history_entries".into(),
+                JsonValue::Array(
+                    proj.script_history
+                        .iter()
+                        .map(|e| {
+                            let mut em = JsonValue::obj();
+                            em.insert("id".into(), JsonValue::Str(e.id.clone()));
+                            em.insert("created_at".into(), JsonValue::Str(format_unix_iso(e.created_at)));
+                            JsonValue::from_obj(em)
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        if include_previz_history {
+            m.insert(
+                "previz_history_entries".into(),
+                JsonValue::Array(
+                    proj.previz_history
+                        .iter()
+                        .map(|e| {
+                            let mut em = JsonValue::obj();
+                            em.insert("id".into(), JsonValue::Str(e.id.clone()));
+                            em.insert("created_at".into(), JsonValue::Str(format_unix_iso(e.created_at)));
+                            JsonValue::from_obj(em)
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        if include_cuts {
+            if cut_filter != "revision_history" {
+                m.insert("cut_numbers_with_review_notes".into(), JsonValue::Array(cut_nums_rn));
+            }
+            if cut_filter != "review_notes" {
+                m.insert("cut_numbers_with_revisions".into(), JsonValue::Array(cut_nums_rev));
+            }
+        }
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    let mut jv = crate::build_review_summary_json(
         &proj,
         include_script,
         include_script_history,
@@ -2439,6 +2657,16 @@ fn tool_project_review_summary(state: &AppState, sid: Option<&str>, args: &JsonV
         only_with_entries,
         cut_filter,
     );
+    if let JsonValue::Object(ref mut obj) = jv {
+        obj.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
+        obj.insert("detail".into(), JsonValue::Str("full".into()));
+        if let Some(ref nums) = filter_cut_nums {
+            let nset: HashSet<i32> = nums.iter().copied().collect();
+            if let Some(JsonValue::Array(cuts_arr)) = obj.get_mut("cuts") {
+                cuts_arr.retain(|c| c.get_i64("number").is_some_and(|n| nset.contains(&(n as i32))));
+            }
+        }
+    }
     tool_result(jv, false)
 }
 
@@ -2454,7 +2682,10 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         Err(e) => return tool_err(e),
     };
 
-    let req_fields = extract_requested_fields(args);
+    let req_fields = match parse_requested_fields(args) {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
     if let Some(ref fields) = req_fields {
         let needs_list_cuts_hint = fields
             .iter()
@@ -2511,15 +2742,51 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
             return tool_result(JsonValue::from_obj(em), true);
         }
         proj.cuts.sort_by_key(|c| c.number);
-        let nums: Option<HashSet<i32>> = args
-            .get("cut_numbers")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
-        let ids: Option<HashSet<String>> = args
-            .get("cut_ids")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).map(String::from).collect());
+        let nums_vec = match opt_strict_i32_list(args, "cut_numbers") {
+            Ok(v) => v,
+            Err(e) => return tool_err(e),
+        };
+        let nums: Option<HashSet<i32>> = nums_vec.as_ref().map(|v| v.iter().copied().collect());
+        let ids_vec: Option<Vec<String>> = match args.get("cut_ids") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let Some(a) = v.as_array() else {
+                    return tool_err("cut_ids must be an array of strings");
+                };
+                let mut out = Vec::with_capacity(a.len());
+                for (i, item) in a.iter().enumerate() {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return tool_err(format!("cut_ids[{}] must be a non-empty string", i));
+                    };
+                    out.push(s.to_string());
+                }
+                Some(out)
+            }
+        };
+        let ids: Option<HashSet<String>> = ids_vec.as_ref().map(|v| v.iter().cloned().collect());
         let f_scene = args.get_str("filter_scene").map(str::trim).filter(|s| !s.is_empty());
+
+        let existing_numbers: HashSet<i32> = proj.cuts.iter().map(|c| c.number).collect();
+        let existing_ids: HashSet<&str> = proj.cuts.iter().map(|c| c.id.as_str()).collect();
+        let missing_cut_numbers: Vec<i32> = nums_vec
+            .as_ref()
+            .map(|v| {
+                let mut m: Vec<i32> = v.iter().copied().filter(|n| !existing_numbers.contains(n)).collect();
+                m.sort_unstable();
+                m.dedup();
+                m
+            })
+            .unwrap_or_default();
+        let missing_cut_ids: Vec<String> = ids_vec
+            .as_ref()
+            .map(|v| {
+                let mut seen = HashSet::new();
+                v.iter()
+                    .filter(|id| !existing_ids.contains(id.as_str()) && seen.insert((*id).clone()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let default_keys = [
             "number",
             "name",
@@ -2583,6 +2850,18 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         out.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
         out.insert("count".into(), JsonValue::Number(arr.len() as f64));
         out.insert("cuts".into(), JsonValue::Array(arr));
+        if !missing_cut_numbers.is_empty() {
+            out.insert(
+                "missing_cut_numbers".into(),
+                JsonValue::Array(missing_cut_numbers.into_iter().map(|n| JsonValue::Number(n as f64)).collect()),
+            );
+        }
+        if !missing_cut_ids.is_empty() {
+            out.insert(
+                "missing_cut_ids".into(),
+                JsonValue::Array(missing_cut_ids.into_iter().map(JsonValue::Str).collect()),
+            );
+        }
         return tool_result(JsonValue::from_obj(out), false);
     }
 
@@ -2601,9 +2880,13 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     }
     let mut changed_keys: Vec<&'static str> = Vec::new();
     let now = now_unix_secs();
-    if let Some(n) = args.get_i64("number") {
-        proj.cuts[idx].number = n as i32;
-        changed_keys.push("number");
+    match opt_strict_i32(args, "number") {
+        Ok(Some(n)) => {
+            proj.cuts[idx].number = n;
+            changed_keys.push("number");
+        }
+        Ok(None) => {}
+        Err(e) => return tool_err(e),
     }
     if let Some(name) = args.get_str("name") {
         proj.cuts[idx].name = if name.trim().is_empty() {
@@ -2788,7 +3071,7 @@ fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
         Err(e) => return tool_err(e),
     };
     let sess = state.mcp.get_session_clone(sid);
-    let deleted_id = {
+    let (deleted_id, proj_rev) = {
         let st = state.store.lock().unwrap();
         let mut proj = match st.load_project(&pid) {
             Ok(p) => p,
@@ -2798,17 +3081,17 @@ fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             Ok(i) => i,
             Err(e) => return tool_err(e),
         };
-        let cid = proj.cuts[idx].id.clone();
-        proj.cuts.remove(idx);
+        let removed = proj.cuts.remove(idx);
+        let cid = removed.id.clone();
         proj.sequence_edit.cut_edits.remove(&cid);
         if proj.last_selected_cut_id.as_deref() == Some(cid.as_str()) {
             proj.last_selected_cut_id = proj.cuts.first().map(|c| c.id.clone());
         }
-        proj.touch_project(now_unix_secs());
+        let rev = proj.record_deleted_cut(removed.id, removed.number, now_unix_secs());
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
-        cid
+        (cid, rev)
     };
     state.mcp.update_session(sid, |s| {
         if s.selected_cut_id.as_deref() == Some(deleted_id.as_str()) {
@@ -2818,6 +3101,7 @@ fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
     m.insert("deleted_cut_id".into(), JsonValue::Str(deleted_id));
+    m.insert("project_revision".into(), JsonValue::Number(proj_rev as f64));
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -4140,16 +4424,36 @@ fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     };
     let filter_take_id = args.get_str("take_id").filter(|s| !s.trim().is_empty());
     let filter_cut_id = args.get_str("cut_id").filter(|s| !s.trim().is_empty());
-    let filter_cut_num = args.get_i64("cut_number").map(|n| n as i32);
+    let filter_cut_num = match opt_strict_i32(args, "cut_number") {
+        Ok(v) => v,
+        Err(e) => return tool_err(e),
+    };
+    if let (Some(cid), Some(cnum)) = (filter_cut_id, filter_cut_num) {
+        if let Some(c) = proj.cuts.iter().find(|c| c.id == cid) {
+            if c.number != cnum {
+                return tool_err(format!(
+                    "Ambiguous cut selector: cut_id '{}' refers to Cut #{}, which conflicts with cut_number={}",
+                    cid, c.number, cnum
+                ));
+            }
+        }
+    }
     let filter_status = args.get_str("status").filter(|s| !s.trim().is_empty());
     let detail = args.get_str("detail").unwrap_or("summary");
-    let req_fields = extract_requested_fields(args);
+    let req_fields = match parse_requested_fields(args) {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
     if let Some(ref fields) = req_fields {
         if let Err(err) = validate_requested_fields(fields, LIST_TAKES_FIELDS, None) {
             return err;
         }
     }
-    let limit = (args.get_u64("limit").unwrap_or(50) as usize).clamp(1, 200);
+    let limit = match opt_strict_u64(args, "limit") {
+        Ok(Some(n)) => (n as usize).clamp(1, 200),
+        Ok(None) => 50,
+        Err(e) => return tool_err(e),
+    };
     let base_url = base_http_url(state);
 
     let mut arr = Vec::new();
@@ -4484,59 +4788,99 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
     }
 
     match action.as_str() {
-        "get" => match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
-            Ok(mut v) => {
-                let filter_cid = args.get_str("cut_id").map(str::trim).filter(|s| !s.is_empty());
-                let filter_cnum = args.get_i64("cut_number").map(|n| n as i32);
-                let filter_cnums: Option<HashSet<i32>> = args
-                    .get("cut_numbers")
-                    .and_then(JsonValue::as_array)
-                    .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
-                let is_filtered = filter_cid.is_some() || filter_cnum.is_some() || filter_cnums.is_some();
-                if let JsonValue::Object(ref mut obj) = v {
-                    obj.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
-                    if is_filtered {
-                        let filtered_cuts: Vec<JsonValue> = obj
-                            .get("cuts")
-                            .and_then(JsonValue::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter(|c| {
-                                        if let Some(cid) = filter_cid {
-                                            if c.get_str("cut_id") != Some(cid) {
-                                                return false;
-                                            }
-                                        }
-                                        if let Some(cn) = filter_cnum {
-                                            if c.get_i64("cut_number").map(|n| n as i32) != Some(cn) {
-                                                return false;
-                                            }
-                                        }
-                                        if let Some(ref nums) = filter_cnums {
-                                            let Some(cn) = c.get_i64("cut_number").map(|n| n as i32) else {
-                                                return false;
-                                            };
-                                            if !nums.contains(&cn) {
-                                                return false;
-                                            }
-                                        }
-                                        true
-                                    })
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if filtered_cuts.is_empty() && (filter_cid.is_some() || filter_cnum.is_some()) {
-                            return tool_err("Requested cut not found in sequence_edit");
-                        }
-                        obj.insert("filtered".into(), JsonValue::Bool(true));
-                        obj.insert("cuts".into(), JsonValue::Array(filtered_cuts));
-                    }
+        "get" => {
+            let filter_cid = args.get_str("cut_id").map(str::trim).filter(|s| !s.is_empty());
+            let filter_cnum = match opt_strict_i32(args, "cut_number") {
+                Ok(v) => v,
+                Err(e) => return tool_err(e),
+            };
+            let filter_cnums_vec = match opt_strict_i32_list(args, "cut_numbers") {
+                Ok(v) => v,
+                Err(e) => return tool_err(e),
+            };
+            if let (Some(cid), Some(cn)) = (filter_cid, filter_cnum) {
+                let Some(c) = proj.cuts.iter().find(|c| c.id == cid) else {
+                    return tool_err(format!("Cut not found: {}", cid));
+                };
+                if c.number != cn {
+                    return tool_err(format!(
+                        "Ambiguous cut selector: cut_id '{}' refers to Cut #{}, which conflicts with cut_number={}",
+                        cid, c.number, cn
+                    ));
                 }
-                tool_result(v, false)
             }
-            Err(e) => tool_err(e),
-        },
+            let filter_cnums: Option<HashSet<i32>> =
+                filter_cnums_vec.as_ref().map(|v| v.iter().copied().collect());
+            let existing_numbers: HashSet<i32> = proj.cuts.iter().map(|c| c.number).collect();
+            let missing_cut_numbers: Vec<i32> = filter_cnums_vec
+                .as_ref()
+                .map(|v| {
+                    let mut m: Vec<i32> = v.iter().copied().filter(|n| !existing_numbers.contains(n)).collect();
+                    m.sort_unstable();
+                    m.dedup();
+                    m
+                })
+                .unwrap_or_default();
+            match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+                Ok(mut v) => {
+                    let is_filtered =
+                        filter_cid.is_some() || filter_cnum.is_some() || filter_cnums.is_some();
+                    if let JsonValue::Object(ref mut obj) = v {
+                        obj.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
+                        if is_filtered {
+                            let filtered_cuts: Vec<JsonValue> = obj
+                                .get("cuts")
+                                .and_then(JsonValue::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|c| {
+                                            if let Some(cid) = filter_cid {
+                                                if c.get_str("cut_id") != Some(cid) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(cn) = filter_cnum {
+                                                if c.get_i64("cut_number").map(|n| n as i32) != Some(cn) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref nums) = filter_cnums {
+                                                let Some(cn) = c.get_i64("cut_number").map(|n| n as i32) else {
+                                                    return false;
+                                                };
+                                                if !nums.contains(&cn) {
+                                                    return false;
+                                                }
+                                            }
+                                            true
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if filtered_cuts.is_empty() && (filter_cid.is_some() || filter_cnum.is_some()) {
+                                return tool_err("Requested cut not found in sequence_edit");
+                            }
+                            obj.insert("filtered".into(), JsonValue::Bool(true));
+                            obj.insert("cuts".into(), JsonValue::Array(filtered_cuts));
+                            if !missing_cut_numbers.is_empty() {
+                                obj.insert(
+                                    "missing_cut_numbers".into(),
+                                    JsonValue::Array(
+                                        missing_cut_numbers
+                                            .into_iter()
+                                            .map(|n| JsonValue::Number(n as f64))
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    tool_result(v, false)
+                }
+                Err(e) => tool_err(e),
+            }
+        }
         "set_cut" => {
             let cut_idx = match resolve_cut_index(&proj, &sess, args) {
                 Ok(i) => i,
@@ -5230,12 +5574,22 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "project_review_summary",
-            "Get a unified summary of project script/previz update histories and per-cut revision_history & review_notes (retake reasons) in JSON or Markdown.",
+            "Get a summary of project script/previz update histories and per-cut revision_history & review_notes. Defaults to compact counts/IDs (detail='summary'); pass detail='full' or format='markdown' for full text.",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
+                ("detail", prop_enum(&["summary", "full"], "Response verbosity for json format (default 'summary'; pass 'full' for complete text).")),
                 ("sections", prop_str_array("Sections to include: script, script_history, previz_history, cuts (default: script_history, previz_history, cuts).")),
                 ("only_with_entries", prop("boolean", "Include only cuts that have revision_history or review_notes (default true).")),
                 ("cut_filter", prop_enum(&["all", "review_notes", "revision_history"], "Filter cuts by entry type (default all).")),
+                ("cut_numbers", {
+                    let mut it = JsonValue::obj();
+                    it.insert("type".into(), JsonValue::Str("integer".into()));
+                    let mut a = JsonValue::obj();
+                    a.insert("type".into(), JsonValue::Str("array".into()));
+                    a.insert("items".into(), JsonValue::from_obj(it));
+                    a.insert("description".into(), JsonValue::Str("Optional list of cut numbers to fetch full entries for.".into()));
+                    JsonValue::from_obj(a)
+                }),
                 ("format", prop_enum(&["json", "markdown"], "Output format (default json).")),
             ],
             &[],
@@ -6096,6 +6450,69 @@ mod tests {
         assert_eq!(lora_args.len(), 2, "Expected auto Turbo LoRA + stacked extra_lora: {:?}", lora_args);
         assert!(lora_args[0].contains("ref2v_turbo_4step"));
         assert!(lora_args[1].contains("Motion_Repair_V2.safetensors:0.80"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r1_to_r5_strict_validation_and_deleted_cuts() {
+        // R2: strict integer parsing rejects fractional numbers
+        assert_eq!(JsonValue::Number(0.5).as_u64(), None);
+        assert_eq!(JsonValue::Number(8.9).as_u64(), None);
+        assert_eq!(JsonValue::Number(1.9).as_i64(), None);
+        assert_eq!(JsonValue::Number(8.0).as_u64(), Some(8));
+        assert_eq!(JsonValue::Number(-3.0).as_i64(), Some(-3));
+
+        // R1: resolve_cut_index rejects contradictory cut_id + cut_number and fractional cut_number
+        let tmp_dir = std::env::temp_dir().join(format!("h3_r1_r5_test_{}", now_unix_secs()));
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = store.create_project("R1R5", 1280, 704, 24).unwrap();
+        let mut c1 = CutRecord::new("cut_1".into(), 1, "C1".into(), 100);
+        c1.revision = 2;
+        let mut c3 = CutRecord::new("cut_3".into(), 3, "C3".into(), 100);
+        c3.revision = 3;
+        proj.cuts.push(c1);
+        proj.cuts.push(c3);
+        let sess = McpSession::new();
+
+        let bad_ambig = json::parse_json(r#"{"cut_id":"cut_1","cut_number":3}"#).unwrap();
+        assert!(resolve_cut_index(&proj, &sess, &bad_ambig).is_err());
+        let ok_match = json::parse_json(r#"{"cut_id":"cut_1","cut_number":1}"#).unwrap();
+        assert_eq!(resolve_cut_index(&proj, &sess, &ok_match).unwrap(), 1);
+        let bad_frac = json::parse_json(r#"{"cut_number":1.9}"#).unwrap();
+        assert!(resolve_cut_index(&proj, &sess, &bad_frac).is_err());
+
+        // R3: stringified JSON array in dialogue runs through the exact same validator
+        let bad_str_dlg = JsonValue::Str(
+            r#"[{"id":"D1","speaker":"甲","text":"hi","start_sec":5.5,"end_sec":3}]"#.into(),
+        );
+        assert!(encode_dialogue_param(&bad_str_dlg).is_err());
+        let dup_str_dlg = JsonValue::Str(
+            r#"[{"id":"D1","speaker":"甲","text":"a"},{"id":"D1","speaker":"乙","text":"b"}]"#.into(),
+        );
+        assert!(encode_dialogue_param(&dup_str_dlg).is_err());
+        let ok_str_dlg = JsonValue::Str(
+            r#"[{"id":"D1","speaker":"甲","text":"hi","start_sec":1.0,"end_sec":2.5}]"#.into(),
+        );
+        assert!(encode_dialogue_param(&ok_str_dlg).is_ok());
+
+        // R4: deleted_cuts tombstone survives roundtrip
+        let del_rev = proj.record_deleted_cut("cut_3".into(), 3, 200);
+        assert!(del_rev > 1);
+        let reloaded = ProjectData::from_json(&proj.to_json()).unwrap();
+        assert_eq!(reloaded.deleted_cuts.len(), 1);
+        assert_eq!(reloaded.deleted_cuts[0].id, "cut_3");
+        assert_eq!(reloaded.deleted_cuts[0].revision, del_rev);
+
+        // R5: parse_requested_fields rejects wrong type, empty array, and non-string items
+        let f_str = json::parse_json(r#"{"fields":"number"}"#).unwrap();
+        assert!(parse_requested_fields(&f_str).is_err());
+        let f_empty = json::parse_json(r#"{"fields":[]}"#).unwrap();
+        assert!(parse_requested_fields(&f_empty).is_err());
+        let f_num = json::parse_json(r#"{"fields":[123]}"#).unwrap();
+        assert!(parse_requested_fields(&f_num).is_err());
+        let f_ok = json::parse_json(r#"{"fields":["number"]}"#).unwrap();
+        assert_eq!(parse_requested_fields(&f_ok).unwrap(), Some(vec!["number".to_string()]));
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

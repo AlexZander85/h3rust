@@ -102,9 +102,23 @@ pub fn append_revision_line(existing: &str, note: &str, ts: u64) -> String {
 }
 
 /// Normalize and validate a structured dialogue array/string input into compact stored text.
+/// Any string beginning with `[` is parsed and validated with the exact same rules as a JSON array,
+/// guaranteeing symmetry with `dialogue_json_value`.
 pub fn encode_dialogue_param(v: &JsonValue) -> Result<String, String> {
     match v {
-        JsonValue::Str(s) => Ok(s.clone()),
+        JsonValue::Str(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') {
+                let parsed = json::parse_json(trimmed)
+                    .map_err(|e| format!("dialogue JSON array parse error: {}", e))?;
+                if !matches!(parsed, JsonValue::Array(_)) {
+                    return Err("dialogue starting with '[' must be a valid JSON array".to_string());
+                }
+                encode_dialogue_param(&parsed)
+            } else {
+                Ok(s.clone())
+            }
+        }
         JsonValue::Null => Ok(String::new()),
         JsonValue::Array(items) => {
             if items.is_empty() {
@@ -1195,6 +1209,31 @@ impl RenderRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeletedCutRecord {
+    pub id: String,
+    pub number: i32,
+    pub revision: u64,
+}
+
+impl DeletedCutRecord {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("number".into(), JsonValue::Number(self.number as f64));
+        m.insert("revision".into(), JsonValue::Number(self.revision as f64));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            number: v.get_i64("number")? as i32,
+            revision: v.get_u64("revision").unwrap_or(1).max(1),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ProjectData {
     pub id: String,
     pub name: String,
@@ -1216,6 +1255,7 @@ pub struct ProjectData {
     pub sequence_edit: SequenceEditConfig,
     pub assets: BTreeMap<String, AssetMeta>,
     pub cuts: Vec<CutRecord>,
+    pub deleted_cuts: Vec<DeletedCutRecord>,
     pub takes: Vec<TakeRecord>,
     pub renders: Vec<RenderRecord>,
 }
@@ -1244,6 +1284,21 @@ impl ProjectData {
     pub fn touch_cut_by_id(&mut self, cut_id: &str, now: u64) -> Option<u64> {
         let idx = self.cuts.iter().position(|c| c.id == cut_id)?;
         Some(self.touch_cut(idx, now))
+    }
+
+    /// Record a deleted cut tombstone and bump project revision (capped to the 200 most recent).
+    pub fn record_deleted_cut(&mut self, id: String, number: i32, now: u64) -> u64 {
+        let rev = self.touch_project(now);
+        self.deleted_cuts.push(DeletedCutRecord {
+            id,
+            number,
+            revision: rev,
+        });
+        if self.deleted_cuts.len() > 200 {
+            let excess = self.deleted_cuts.len() - 200;
+            self.deleted_cuts.drain(0..excess);
+        }
+        rev
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -1303,6 +1358,12 @@ impl ProjectData {
             "cuts".into(),
             JsonValue::Array(self.cuts.iter().map(CutRecord::to_json).collect()),
         );
+        if !self.deleted_cuts.is_empty() {
+            m.insert(
+                "deleted_cuts".into(),
+                JsonValue::Array(self.deleted_cuts.iter().map(DeletedCutRecord::to_json).collect()),
+            );
+        }
         m.insert(
             "takes".into(),
             JsonValue::Array(self.takes.iter().map(TakeRecord::to_json).collect()),
@@ -1328,6 +1389,11 @@ impl ProjectData {
             .and_then(JsonValue::as_array)
             .map(|a| a.iter().filter_map(CutRecord::from_json).collect())
             .unwrap_or_default();
+        let deleted_cuts: Vec<DeletedCutRecord> = v
+            .get("deleted_cuts")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(DeletedCutRecord::from_json).collect())
+            .unwrap_or_default();
         let takes = v
             .get("takes")
             .and_then(JsonValue::as_array)
@@ -1351,7 +1417,8 @@ impl ProjectData {
             .map(HistoryEntry::parse_array)
             .unwrap_or_default();
         let max_cut_rev = cuts.iter().map(|c: &CutRecord| c.revision).max().unwrap_or(1);
-        let revision = v.get_u64("revision").unwrap_or(1).max(max_cut_rev).max(1);
+        let max_del_rev = deleted_cuts.iter().map(|d: &DeletedCutRecord| d.revision).max().unwrap_or(1);
+        let revision = v.get_u64("revision").unwrap_or(1).max(max_cut_rev).max(max_del_rev).max(1);
         Some(Self {
             id: v.get_str("id")?.to_string(),
             name: v.get_str("name").unwrap_or("Untitled").to_string(),
@@ -1385,6 +1452,7 @@ impl ProjectData {
             sequence_edit,
             assets,
             cuts,
+            deleted_cuts,
             takes,
             renders,
         })
@@ -1515,6 +1583,7 @@ impl ProjectStore {
             sequence_edit: SequenceEditConfig::default(),
             assets: BTreeMap::new(),
             cuts: vec![CutRecord::new(initial_cut_id, 0, "Cut 0".to_string(), now)],
+            deleted_cuts: Vec::new(),
             takes: Vec::new(),
             renders: Vec::new(),
         };

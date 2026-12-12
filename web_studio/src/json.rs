@@ -50,11 +50,27 @@ impl JsonValue {
     }
 
     pub fn as_i64(&self) -> Option<i64> {
-        self.as_f64().map(|n| n as i64)
+        self.as_f64().and_then(|n| {
+            if n.is_finite()
+                && n.fract() == 0.0
+                && n >= -9223372036854775808.0
+                && n < 9223372036854775808.0
+            {
+                Some(n as i64)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn as_u64(&self) -> Option<u64> {
-        self.as_f64().and_then(|n| if n >= 0.0 { Some(n as u64) } else { None })
+        self.as_f64().and_then(|n| {
+            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n < 18446744073709551616.0 {
+                Some(n as u64)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn as_bool(&self) -> Option<bool> {

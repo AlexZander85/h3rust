@@ -1045,7 +1045,11 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
         return;
     }
     let cut = &mut proj.cuts[cidx];
-    if let Some(n) = body.get_i64("number") {
+    if let Some(nv) = body.get("number").filter(|v| !v.is_null()) {
+        let Some(n) = nv.as_i64().filter(|&x| x >= i32::MIN as i64 && x <= i32::MAX as i64) else {
+            send_error(stream, 400, "number must be an integer");
+            return;
+        };
         cut.number = n as i32;
     }
     if let Some(name) = body.get_str("name") {
@@ -1139,8 +1143,13 @@ fn handle_delete_cut(stream: &mut TcpStream, pid: &str, cid: &str, state: &AppSt
             return;
         }
     };
-    proj.cuts.retain(|c| c.id != cid);
-    proj.sequence_edit.cut_edits.remove(cid);
+    if let Some(pos) = proj.cuts.iter().position(|c| c.id == cid) {
+        let removed = proj.cuts.remove(pos);
+        proj.sequence_edit.cut_edits.remove(cid);
+        proj.record_deleted_cut(removed.id, removed.number, now_unix_secs());
+    } else {
+        proj.sequence_edit.cut_edits.remove(cid);
+    }
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;

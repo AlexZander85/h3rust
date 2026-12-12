@@ -47,7 +47,7 @@
 ### 2-4. `cut_details` の一括取得＆ `select_cut` / `configure_cut` / `select_take` の重複撤去
 - **`cut_details`** が複数カット一括取得（読み取り専用）に対応しました：
   - `cut_numbers`（整数配列）、`cut_ids`（文字列配列）、または `filter_scene`（シーン番号）を指定すると、`{ project_id, count, cuts: [...] }` を 1 回の呼び出しで返却（`fields` 併用で最小トークン化）。
-  - 例：`{"filter_scene": "S01", "fields": ["adopted", "dialogue"]}`
+  - 例：`{"filter_scene": "01", "fields": ["adopted", "dialogue"]}`（`scene_number` の保存値を完全一致指定）
 - **`select_cut` / `configure_cut` / `update_cut` / `select_take`** で `cut` オブジェクトを軽量サマリー化し、トップレベル `settings` との二重返却および `active_take` のフル展開重複を解消しました。
 
 ### 2-5. 台詞の構造化拡張（台詞 ID・演技・発話時刻）
@@ -129,3 +129,16 @@
 | **F08** 台詞データの矛盾許容・スキーマ不足 | `encode_dialogue_param` でカット内 `id` 重複、負の `start_sec` / `end_sec`、`end_sec < start_sec` をエラー拒否。マニフェストに `dialogue.items` および `configure_cut.extra_loras.items` の明示的オブジェクトスキーマを追加（時刻はカット内相対秒・両端含む）。 |
 | **F09** 旧ジョブ代替検索時の ID 混在 | `find_take_by_job_id` で `job_id` 完全一致を優先してから `take_id` へフォールバックし、`get_queue` / REST `/api/jobs/:jid` で `resolved_by: "job_id" \| "take_id"` を明示。旧データの未保存 `job_id` は `null` のまま返却。 |
 | **F10** `sequence_edit(action="get")` の未絞込み | `cut_id` / `cut_number` / `cut_numbers` 指定時に `cuts` 配列を対象カットだけに絞り込み、`filtered: true` と `project_revision` を返却。 |
+
+---
+
+## 5. 再検証（R1〜R5）および `project_review_summary` 軽量化対応
+
+| 指摘 | 対応内容 |
+|---|---|
+| **R1** 矛盾した `cut_id` + `cut_number` 指定 | `resolve_cut_index`（および `list_takes` / `sequence_edit(get)`）で `cut_id` と `cut_number` の同時指定を照合し、別カットを指す場合は保存前にエラー拒否。 |
+| **R2** 整数引数での小数切り捨て | `json.rs` の `as_i64` / `as_u64` で `fract() == 0.0` と範囲を厳格判定し、`cut_number`, `number`, `expected_revision`, `since_revision`, `start_cut`, `end_cut`, `cut_numbers`, `limit` および REST 側でも非整数・小数を保存／一覧返却前に拒否。 |
+| **R3** 文字列化した台詞 JSON 配列の検証バイパス | `store.rs::encode_dialogue_param` で `[` 始まりの文字列を JSON パースし配列経路と同一の検証（重複 `id`・負値・`end_sec < start_sec`）を実行。MCP・REST とも入出力を完全対称化。 |
+| **R4** 削除カットが差分取得に出ない | `ProjectData` に `deleted_cuts`（最新 200 件の削除記録 `{id, number, revision}`）を追加。`delete_cut`（MCP / REST）で記録し、`list_cuts(since_revision=...)` で対象版以降の削除を `deleted_cuts` として返却。 |
+| **R5** 不正な `fields` 型・空配列、欠落 `cut_numbers` の黙殺 | `fields` の型違い（文字列・数値要素等）・空配列 `[]` を `invalid_fields` エラーで明示拒否。`list_cuts` / `cut_details` / `sequence_edit(get)` で指定された `cut_numbers` / `cut_ids` に存在しない項目がある場合は `missing_cut_numbers` / `missing_cut_ids` を返却。 |
+| **`project_review_summary` 軽量化** | JSON 形式の既定を `detail: "summary"`（件数・履歴 ID 一覧・指摘／修正歴のあるカット番号のみ）へ変更し、全文は `detail: "full"` または `cut_numbers` / `format: "markdown"` で明示取得する設計へ改善。 |

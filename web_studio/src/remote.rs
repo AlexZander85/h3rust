@@ -1286,6 +1286,7 @@ pub fn build_remote_synthetic_plan_inputs(
         last_selected_cut_id: None,
         sequence_edit: crate::store::SequenceEditConfig::default(),
         cuts: vec![CutRecord::new("remote".to_string(), 0, "Remote".to_string(), 0)],
+        deleted_cuts: Vec::new(),
         assets: asset_map,
         takes: Vec::new(),
         renders: Vec::new(),
