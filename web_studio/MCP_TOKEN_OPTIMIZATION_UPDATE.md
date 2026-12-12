@@ -9,14 +9,16 @@
 
 実プロジェクト `人形の涙 第4話 | Astra 6.3 (Codex EP04)`（62 カット・3 テイク）に対する実測値：
 
-| インターフェース | 修正前（評価時実測） | 修正後（実測サイズ / 目安トークン） | 主な削減要因 |
+| インターフェース | 修正前（Qwen3 実測） | 修正後（実測サイズ / Qwen3 実測） | 主な削減要因 |
 |---|---|---|---|
-| `list_cuts`（全 62 カット・既定） | 62,962 tok | **13,516 bytes**（約 3,000〜3,500 tok） | `structuredContent` 廃止＋`settings`/`link_source` 除外＋空フィールド省略 |
-| `list_cuts`（`fields` 最小指定） | 62,962 tok | **8,611 bytes**（約 2,000 tok 前後） | 必要キーのみ返却（さらに `scene_number` / `since_updated_at` で絞り込み可） |
-| `list_takes`（1 件・既定） | 4,920 tok | **287 bytes**（約 65〜75 tok） | 既定 `detail="summary"` 化＋`structuredContent` 廃止＋重複キー撤去 |
-| `cut_details`（`fields: ["adopted"]`） | 2,344 tok | **42 bytes**（約 15 tok） | `structuredContent` 廃止＋`fields` 最小返却（`{"adopted":true,"id":"..."}`） |
+| `list_cuts`（全 62 カット・既定） | 62,962 tok | **14,343 bytes / 6,218 tok**（約 90.1% 減） | `structuredContent` 廃止＋`settings`/`link_source` 除外＋空フィールド省略（`revision` 追加込み） |
+| `list_cuts`（5 項目指定：`id,number,name,active_take_id,adopted`） | 62,962 tok | **7,392 bytes / 3,404 tok**（約 94.6% 減） | 必要キーのみ返却（さらに `scene_number` / `since_revision` で絞り込み可） |
+| `list_takes`（1 件・既定） | 4,920 tok | **287 bytes / 146 tok**（約 97.0% 減） | 既定 `detail="summary"` 化＋`structuredContent` 廃止＋重複キー撤去 |
+| `cut_details`（`fields: ["adopted"]`） | 2,344 tok（全欄） | **42 bytes / 25 tok** | `fields` 最小返却（`{"adopted":true,"id":"..."}`） |
+| `sequence_edit`（`action="get", cut_number=2`） | 7,132 tok（全 62 件） | **619 bytes / 251 tok**（約 96.5% 減） | 単一カット絞り込み対応（F10） |
+| `project_review_summary`（既定 JSON） | 51,571 tok（全文） | **既定 `detail="summary"` で件数・対象カット番号のみ返却** | 全文は `detail="full"` または `cut_numbers` / `format="markdown"` で明示取得 |
 
-※ 全 35 ツールで `content` と `structuredContent` の二重送信を完全に廃止したため、すべてのツール呼び出しで一律 50% の重複を排除しています。
+※ 全 35 ツールで `content` と `structuredContent` の二重送信を完全に廃止しました（`result` 全体での重複を排除）。
 
 ---
 
@@ -107,11 +109,11 @@
 
 ---
 
-## 3. 検証結果
-- `cargo test --manifest-path web_studio\Cargo.toml`：**17 / 17 PASS**（警告 0 件）
+## 3. 検証結果（最新ビルド）
+- `cargo test --manifest-path web_studio\Cargo.toml`：**18 / 18 PASS**（警告 0 件）
 - `cargo build --manifest-path web_studio\Cargo.toml --release`：成功（警告 0 件）、`http://127.0.0.1:7860` / `/mcp` 稼働中
-- ビルド SHA-256（`h3rust-web.exe`）：`57D120F82B5AF2073F8BCA495AEED48915A43C761D396983E137C79BACA1FF39`
-- E2E ＆ 回帰テスト：全 35 ツール、重複排除、F01〜F10 実機検証、自動モードモデル／追加 LoRA 検証、既存リグレッションすべて PASS
+- ビルド SHA-256（`h3rust-web.exe`）：`940C4036609FEF5E929C6425E3153D7C6434849D2881FE85B97D95A333503B62`
+- 実機 E2E ＆ 回帰テスト：R1〜R5 + `project_review_summary`、F01〜F10、自動モードモデル／追加 LoRA、既存リグレッション — **4 スイートすべて PASS**
 
 ---
 
