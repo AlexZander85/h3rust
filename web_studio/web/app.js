@@ -24,6 +24,7 @@ const state = {
   },
   linkSource: null,
   lastKeyLinkSource: null,
+  guideVideoTakeId: "",
   activeJobId: null,
   jobTimer: null,
   planTimer: null,
@@ -76,10 +77,84 @@ function fmtDate(sec) {
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function alignFrames(raw) {
-  const f = Math.max(5, Math.min(362, Math.round(raw)));
+function isContextWindowsEnabled() {
+  const el = $("mCwMode");
+  return !!(el && el.value && el.value !== "off");
+}
+
+function currentMaxFrames() {
+  return isContextWindowsEnabled() ? 1569 : 362;
+}
+
+function alignFrames(raw, maxCap = null) {
+  const cap = maxCap || currentMaxFrames();
+  const f = Math.max(5, Math.min(cap, Math.round(raw)));
   if (f <= 5) return 5;
-  return Math.min(362, Math.floor((f - 5 + 16) / 17) * 17 + 5);
+  return Math.min(cap, Math.floor((f - 5 + 16) / 17) * 17 + 5);
+}
+
+function parseCwPromptsText(raw) {
+  if (!raw || !raw.trim()) return [];
+  const hasSep = /^\s*---\s*$/m.test(raw);
+  const parts = hasSep ? raw.split(/^\s*---\s*$/m) : raw.split(/\n\s*\n+/);
+  return parts.map((s) => s.trim()).filter(Boolean);
+}
+
+function formatCwPromptsText(arr) {
+  if (!Array.isArray(arr) || !arr.length) return "";
+  return arr.map((s) => String(s || "").trim()).filter(Boolean).join("\n---\n");
+}
+
+function syncContextWindowsUi() {
+  const mode = $("mCwMode") ? $("mCwMode").value : "off";
+  const enabled = mode !== "off";
+  if ($("cwOptionsWrap")) {
+    $("cwOptionsWrap").classList.toggle("hidden", !enabled);
+  }
+  if ($("framesInput")) {
+    $("framesInput").max = enabled ? "1569" : "362";
+  }
+  if ($("secondsInput")) {
+    $("secondsInput").max = enabled ? "66.0" : "15.0";
+  }
+  if ($("cwWindowHint")) {
+    const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
+    if (!enabled) {
+      $("cwWindowHint").textContent = `最大 362f (${(362 / fps).toFixed(1)}s)`;
+    } else {
+      const aligned = currentAlignedFrames();
+      const cwLen = Math.max(22, Math.min(362, parseInt($("mCwLength") && $("mCwLength").value, 10) || 209));
+      const cwOv = Math.max(5, Math.min(cwLen - 17, parseInt($("mCwOverlap") && $("mCwOverlap").value, 10) || 39));
+      const stride = Math.max(17, cwLen - cwOv);
+      const nWin = aligned <= cwLen ? 1 : Math.ceil((aligned - cwLen) / stride) + 1;
+      $("cwWindowHint").textContent =
+        nWin > 1
+          ? `CW ${nWin}窓 (${aligned}f / ${(aligned / fps).toFixed(1)}s)`
+          : `最大 1569f (現在 ${aligned}f・1窓)`;
+    }
+  }
+}
+
+function syncGuideVideoBanner() {
+  const tid = (state.guideVideoTakeId || "").trim();
+  const banner = $("guideVideoBanner");
+  const txt = $("guideVideoText");
+  const btn = $("btnGuideVideoPrevCut");
+  if (btn) btn.classList.toggle("active", !!tid);
+  if (!banner || !txt) return;
+  if (!tid) {
+    banner.classList.add("hidden");
+    txt.textContent = "";
+    return;
+  }
+  const takes = (state.project && state.project.takes) || [];
+  const tRec = takes.find((x) => x.id === tid);
+  const fCount = Math.max(5, Math.min(124, parseInt($("mGuideVideoFrames") && $("mGuideVideoFrames").value, 10) || 22));
+  const label = tRec
+    ? `Cut ${tRec.cut_number}${tRec.cut_name ? ` (${tRec.cut_name})` : ""} / ${tid}`
+    : tid;
+  txt.textContent = `🎬 末尾${fCount}f 動+音アンカー: ${label}`;
+  banner.classList.remove("hidden");
 }
 
 function getWidthHeight() {
@@ -103,7 +178,7 @@ function currentAlignedFrames() {
   } else {
     raw = Math.max(5, Number($("framesInput").value) || 124);
   }
-  return Math.min(362, alignFrames(raw));
+  return Math.min(currentMaxFrames(), alignFrames(raw));
 }
 
 function defaultDisabledMaterials() {
@@ -175,6 +250,7 @@ function updateDurationDisplay() {
   if (state.project && state.assets && state.assets.keys && state.assets.keys.length) {
     renderMaterialSlots();
   }
+  syncContextWindowsUi();
 }
 
 function renderEngineStatus() {
@@ -932,6 +1008,14 @@ function defaultCutSettings() {
       sigmas: "",
       video_vae_int8: true,
       fl2va_mode: false,
+      context_windows: "off",
+      cw_length: 209,
+      cw_overlap: 39,
+      cw_carry: 22,
+      cw_seq_steps: null,
+      cw_prompts: [],
+      guide_video_take_id: "",
+      guide_video_frames: 22,
     },
     assets: {
       first_key: null,
@@ -1045,6 +1129,14 @@ function collectCutSettingsFromForm() {
       sigmas: $("mSigmas").value.trim(),
       video_vae_int8: $("mVaeInt8").checked,
       fl2va_mode: $("mFl2vaMode").checked,
+      context_windows: $("mCwMode") ? $("mCwMode").value : "off",
+      cw_length: $("mCwLength") ? (parseInt($("mCwLength").value, 10) || 209) : 209,
+      cw_overlap: $("mCwOverlap") ? (parseInt($("mCwOverlap").value, 10) || 39) : 39,
+      cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
+      cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
+      cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      guide_video_take_id: (state.guideVideoTakeId || "").trim(),
+      guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
     assets: {
       first_key: state.assets.first_key || null,
@@ -1092,6 +1184,19 @@ function applyManualParamsToForm(rawMp) {
   $("mSigmas").value = mp.sigmas || "";
   $("mVaeInt8").checked = mp.video_vae_int8 !== undefined ? !!mp.video_vae_int8 : true;
   $("mFl2vaMode").checked = !!mp.fl2va_mode;
+  if ($("mCwMode")) {
+    const cwMode = mp.context_windows === "on" || mp.context_windows === "auto" ? mp.context_windows : "off";
+    $("mCwMode").value = cwMode;
+  }
+  if ($("mCwLength")) $("mCwLength").value = mp.cw_length !== undefined && mp.cw_length !== null ? mp.cw_length : 209;
+  if ($("mCwOverlap")) $("mCwOverlap").value = mp.cw_overlap !== undefined && mp.cw_overlap !== null ? mp.cw_overlap : 39;
+  if ($("mCwCarry")) $("mCwCarry").value = mp.cw_carry !== undefined && mp.cw_carry !== null ? mp.cw_carry : 22;
+  if ($("mCwSeqSteps")) $("mCwSeqSteps").value = mp.cw_seq_steps !== undefined && mp.cw_seq_steps !== null ? mp.cw_seq_steps : "";
+  if ($("mCwPrompts")) $("mCwPrompts").value = formatCwPromptsText(mp.cw_prompts);
+  state.guideVideoTakeId = typeof mp.guide_video_take_id === "string" ? mp.guide_video_take_id.trim() : "";
+  if ($("mGuideVideoFrames")) $("mGuideVideoFrames").value = mp.guide_video_frames !== undefined && mp.guide_video_frames !== null ? mp.guide_video_frames : 22;
+  syncContextWindowsUi();
+  syncGuideVideoBanner();
 }
 
 function applyCutSettingsToForm(rawSettings, cutMeta = null) {
@@ -1147,6 +1252,7 @@ function applyCutSettingsToForm(rawSettings, cutMeta = null) {
     }
 
     applyManualParamsToForm(s.manual_params);
+    updateDurationDisplay();
 
     const a = s.assets && typeof s.assets === "object" ? s.assets : {};
     state.assets = {
@@ -2650,6 +2756,14 @@ function collectRequestPayload() {
       sigmas: $("mSigmas").value.trim(),
       video_vae_int8: $("mVaeInt8").checked,
       fl2va_mode: $("mFl2vaMode").checked,
+      context_windows: $("mCwMode") ? $("mCwMode").value : "off",
+      cw_length: $("mCwLength") ? (parseInt($("mCwLength").value, 10) || 209) : 209,
+      cw_overlap: $("mCwOverlap") ? (parseInt($("mCwOverlap").value, 10) || 39) : 39,
+      cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
+      cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
+      cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      guide_video_take_id: (state.guideVideoTakeId || "").trim(),
+      guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
   };
 }
@@ -5271,6 +5385,7 @@ function bindEvents() {
   [
     "mModel", "mLora", "mLoraStrength", "mLoraMode",
     "mExtraLora", "mExtraLoraStrength", "mExtraLoraMode",
+    "mCwMode", "mCwLength", "mCwOverlap", "mCwCarry", "mCwSeqSteps", "mCwPrompts", "mGuideVideoFrames",
     "mPreset", "mSteps",
     "mSampler", "mScheduler", "mAttn", "mPrevizScale", "mOffload", "mSigmas",
     "mVaeInt8", "mFl2vaMode", "audioModeSelect", "cutNameInput"
@@ -5278,10 +5393,40 @@ function bindEvents() {
     const el = $(id);
     if (!el) return;
     el.addEventListener("change", () => {
+      if (id === "mCwMode" || id === "mCwLength" || id === "mCwOverlap") {
+        syncContextWindowsUi();
+        updateDurationDisplay();
+      } else if (id === "mGuideVideoFrames") {
+        syncGuideVideoBanner();
+      }
       schedulePlanPreview();
       scheduleSaveCutSettings();
     });
   });
+
+  if ($("btnGuideVideoPrevCut")) {
+    $("btnGuideVideoPrevCut").addEventListener("click", () => {
+      if (!state.project) return;
+      const cand = findAdjacentCutTake("prev");
+      if (!cand || !cand.take) {
+        showToast("前カットに完了済みテイクが見つかりません", 3500);
+        return;
+      }
+      state.guideVideoTakeId = cand.take.id;
+      syncGuideVideoBanner();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+      showToast(`Cut ${cand.cut.number} の末尾22f（映像＋音声）を連続アンカーに設定しました`, 3000);
+    });
+  }
+  if ($("btnClearGuideVideo")) {
+    $("btnClearGuideVideo").addEventListener("click", () => {
+      state.guideVideoTakeId = "";
+      syncGuideVideoBanner();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+    });
+  }
 
   if ($("btnRefreshModels")) {
     $("btnRefreshModels").addEventListener("click", async () => {

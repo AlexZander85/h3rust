@@ -49,6 +49,7 @@ pub struct H3TextConditioning {
 }
 
 /// Vision input block (either single image duplicated to 2 temporal frames, or 2-frame video pair).
+#[derive(Clone)]
 pub struct VisionBlockInput {
     /// RGB float32 in [0, 1], shape [num_frames, H, W, 3] where num_frames is 1 or 2.
     pub frames_hwc: Vec<f32>,
@@ -58,6 +59,7 @@ pub struct VisionBlockInput {
 }
 
 /// One segment in the H3 prompt sequence.
+#[derive(Clone)]
 pub enum PromptSegment {
     Text(String),
     Vision(VisionBlockInput),

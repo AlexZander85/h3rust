@@ -1288,16 +1288,19 @@ fn handle_get_project_file(
 
 pub(crate) fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
     let fps = (body.get_u64("fps").unwrap_or(24) as usize).clamp(8, 60);
+    let mp_ref = body.get("manual_params").cloned().unwrap_or_else(|| JsonValue::from_obj(JsonValue::obj()));
+    let max_frames = engine::max_frames_for_manual_params(&mp_ref);
+    let max_sec = if max_frames > engine::MAX_STANDARD_FRAMES { 66.0 } else { 20.0 };
     let duration_mode = body.get_str("duration_mode").unwrap_or("frames").to_string();
     let (raw_frames, duration_sec) = if duration_mode == "seconds" {
-        let sec = body.get_f64("duration_sec").unwrap_or(5.0).clamp(0.2, 20.0);
+        let sec = body.get_f64("duration_sec").unwrap_or(5.0).clamp(0.2, max_sec);
         let rf = (sec * fps as f64).round().max(5.0) as usize;
         (rf, sec)
     } else {
-        let rf = (body.get_u64("frames").unwrap_or(124) as usize).clamp(5, 362);
+        let rf = (body.get_u64("frames").unwrap_or(124) as usize).clamp(5, max_frames);
         (rf, rf as f64 / fps as f64)
     };
-    let aligned_frames = align_h3_frames(raw_frames).min(362);
+    let aligned_frames = align_h3_frames(raw_frames).min(max_frames);
     let width = ((body.get_u64("width").unwrap_or(1280) as usize) / 32 * 32).clamp(256, 1920);
     let height = ((body.get_u64("height").unwrap_or(704) as usize) / 32 * 32).clamp(256, 1920);
 
@@ -2363,7 +2366,11 @@ fn handle_enhance_prompt(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
     } else {
         body.get_u64("frames").unwrap_or(124) as usize
     };
-    let aligned_frames = align_h3_frames(raw_frames).min(362);
+    let max_f = body
+        .get("manual_params")
+        .map(engine::max_frames_for_manual_params)
+        .unwrap_or(engine::MAX_STANDARD_FRAMES);
+    let aligned_frames = align_h3_frames(raw_frames).min(max_f);
 
     let vision_images = if ecfg.send_vision {
         let st = state.store.lock().unwrap();

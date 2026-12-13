@@ -394,6 +394,18 @@ pub fn system_prompt_presets_json() -> JsonValue {
 }
 
 /// Align frame count to MiniMax H3 temporal grid (17k + 5), matching `pipeline::temporal_shape`.
+pub const MAX_STANDARD_FRAMES: usize = 362;
+pub const MAX_CW_FRAMES: usize = 1569; // 9 even windows: 170 * 8 + 209 (~65.4s @ 24fps)
+
+pub fn max_frames_for_manual_params(mp: &JsonValue) -> usize {
+    let cw_mode = mp.get_str("context_windows").unwrap_or("off");
+    if cw_mode == "on" || cw_mode == "auto" {
+        MAX_CW_FRAMES
+    } else {
+        MAX_STANDARD_FRAMES
+    }
+}
+
 pub fn align_h3_frames(raw_frames: usize) -> usize {
     if raw_frames <= 5 {
         5
@@ -1135,7 +1147,136 @@ pub fn resolve_generation_plan(
         }
     }
 
+    // Optional Context Windows (long continuous shots > cw_length, default OFF)
+    let cw_mode = mp.get_str("context_windows").unwrap_or("off").trim().to_ascii_lowercase();
+    let cw_length = align_h3_frames(
+        (mp.get_u64("cw_length").unwrap_or(209) as usize).clamp(22, MAX_STANDARD_FRAMES),
+    );
+    let max_ov = cw_length.saturating_sub(17).max(5);
+    let cw_overlap_raw = (mp.get_u64("cw_overlap").unwrap_or(39) as usize).clamp(5, max_ov);
+    let cw_overlap = {
+        let mut f = cw_overlap_raw;
+        while f > 5 && f % 17 != 5 {
+            f -= 1;
+        }
+        f.max(5)
+    };
+    let cw_carry_raw = (mp.get_u64("cw_carry").unwrap_or(22) as usize).clamp(5, cw_overlap);
+    let cw_carry = {
+        let mut f = cw_carry_raw;
+        while f > 5 && f % 17 != 5 {
+            f -= 1;
+        }
+        f.max(5)
+    };
+    let cw_seq_steps = mp
+        .get("cw_seq_steps")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n as usize);
+    let cw_prompts: Vec<String> = mp
+        .get("cw_prompts")
+        .and_then(JsonValue::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(JsonValue::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cw_active = (cw_mode == "on" || (cw_mode == "auto" && take.aligned_frames > cw_length))
+        && take.aligned_frames > cw_length;
+    if cw_active {
+        let stride = cw_length.saturating_sub(cw_overlap).max(17);
+        let mut n_wins = 1usize;
+        let mut s = 0usize;
+        while s + cw_length < take.aligned_frames {
+            s += stride;
+            n_wins += 1;
+        }
+        args.push("--context-windows".into());
+        args.push("--cw-length".into());
+        args.push(cw_length.to_string());
+        args.push("--cw-overlap".into());
+        args.push(cw_overlap.to_string());
+        args.push("--cw-carry".into());
+        args.push(cw_carry.to_string());
+        if let Some(ss) = cw_seq_steps {
+            args.push("--cw-seq-steps".into());
+            args.push(ss.to_string());
+        }
+        for wp in &cw_prompts {
+            args.push("--cw-prompt".into());
+            args.push(wp.clone());
+        }
+        let cw_tag = format!("CW {}窓({}f/ov{}f/carry{}f)", n_wins, cw_length, cw_overlap, cw_carry);
+        if summary.ends_with(']') {
+            summary.pop();
+            summary.push_str(&format!(" / {}]", cw_tag));
+        } else {
+            summary.push_str(&format!(" [{}]", cw_tag));
+        }
+        if !is_manual && !use_cfg && eff_steps < 8 {
+            let cw_hint = "コンテキストウィンドウ使用時は、継ぎ目の滑らかさ向上のため「最高画質 (Turbo8 / 8段)」またはマニュアル 16段設定を推奨します。";
+            warning = Some(match warning {
+                Some(prev) => format!("{} / {}", prev, cw_hint),
+                None => cw_hint.to_string(),
+            });
+        }
+    }
+
+    // Optional 22f Video+Audio continuation anchor (--guide-video)
+    let guide_video_take_id = mp
+        .get_str("guide_video_take_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let guide_video_frames = align_h3_frames(
+        (mp.get_u64("guide_video_frames").unwrap_or(22) as usize).clamp(5, 107),
+    );
+    if let Some(ref gv_tid) = guide_video_take_id {
+        if let Some(src_take) = proj.takes.iter().find(|t| &t.id == gv_tid && t.status == "done") {
+            let vfile = src_take.video_master.as_ref().or(src_take.video_preview.as_ref());
+            if let Some(fname) = vfile {
+                if let Ok(odir) = store.outputs_dir(&proj.id) {
+                    let vp = odir.join(fname);
+                    if vp.is_file() {
+                        args.push("--guide-video".into());
+                        args.push(vp.to_string_lossy().to_string());
+                        args.push("--guide-video-frames".into());
+                        args.push(guide_video_frames.to_string());
+                        let gv_tag = format!("末尾{}f動+音接続", guide_video_frames);
+                        if summary.ends_with(']') {
+                            summary.pop();
+                            summary.push_str(&format!(" / {}]", gv_tag));
+                        } else {
+                            summary.push_str(&format!(" [{}]", gv_tag));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut eff_mp = JsonValue::obj();
+    eff_mp.insert("context_windows".into(), JsonValue::Str(cw_mode));
+    eff_mp.insert("cw_length".into(), JsonValue::Number(cw_length as f64));
+    eff_mp.insert("cw_overlap".into(), JsonValue::Number(cw_overlap as f64));
+    eff_mp.insert("cw_carry".into(), JsonValue::Number(cw_carry as f64));
+    if let Some(ss) = cw_seq_steps {
+        eff_mp.insert("cw_seq_steps".into(), JsonValue::Number(ss as f64));
+    }
+    if !cw_prompts.is_empty() {
+        eff_mp.insert(
+            "cw_prompts".into(),
+            JsonValue::Array(cw_prompts.into_iter().map(JsonValue::Str).collect()),
+        );
+    }
+    if let Some(gv_tid) = guide_video_take_id {
+        eff_mp.insert("guide_video_take_id".into(), JsonValue::Str(gv_tid));
+        eff_mp.insert("guide_video_frames".into(), JsonValue::Number(guide_video_frames as f64));
+    }
     eff_mp.insert(
         "model".into(),
         JsonValue::Str(if requested_model != "auto" && !requested_model.is_empty() {

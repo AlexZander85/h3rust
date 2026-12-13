@@ -336,6 +336,48 @@ pub fn make_silence_stereo_32khz(num_samples: usize) -> (Vec<f32>, Vec<f32>) {
     (vec![0.0f32; num_samples], vec![0.0f32; num_samples])
 }
 
+/// Load the last `tail_frames` RGB frames (at `fps`, cover-cropped to `target_w x target_h`)
+/// and matching tail stereo 32 kHz audio (if the container has an audio track) from a video file.
+/// Used for multi-frame video+audio continuation anchors (e.g. 22f = ~0.92s at 24fps).
+pub fn load_video_tail_rgb_and_audio<P: AsRef<Path>>(
+    path: P,
+    target_w: usize,
+    target_h: usize,
+    fps: f64,
+    tail_frames: usize,
+) -> Result<(Vec<f32>, usize, Option<(Vec<f32>, Vec<f32>)>), String> {
+    let p_str = path.as_ref().to_string_lossy().to_string();
+    let fps = fps.max(1.0);
+    // Decode at target fps (capped generously at 2400f = 100s) and slice the final `tail_frames`
+    let (all_rgb, total_f) = load_video_rgb_f32_fps(&p_str, target_w, target_h, fps, 2400, true)?;
+    if total_f == 0 {
+        return Err(format!("guide video contains 0 frames: {}", p_str));
+    }
+    let keep = tail_frames.min(total_f);
+    let start_f = total_f - keep;
+    let frame_elems = target_w * target_h * 3;
+    let tail_rgb = all_rgb[start_f * frame_elems..(start_f + keep) * frame_elems].to_vec();
+
+    // Extract matching tail stereo 32kHz audio if present
+    let target_samples = ((keep as f64 / fps) * 32000.0).round() as usize;
+    let tail_audio = match load_audio_stereo_32khz(&p_str, None) {
+        Ok((l, r)) if !l.is_empty() && target_samples > 0 => {
+            let n = l.len().min(r.len());
+            if n >= target_samples {
+                Some((l[n - target_samples..n].to_vec(), r[n - target_samples..n].to_vec()))
+            } else {
+                let mut pl = vec![0.0f32; target_samples - n];
+                let mut pr = vec![0.0f32; target_samples - n];
+                pl.extend_from_slice(&l[..n]);
+                pr.extend_from_slice(&r[..n]);
+                Some((pl, pr))
+            }
+        }
+        _ => None,
+    };
+    Ok((tail_rgb, keep, tail_audio))
+}
+
 /// Dual-stream FFmpeg video encoder pipe:
 ///   1) Master:  BT.709 10-bit YUV 4:4:4 -> HEVC (NVENC / libx265) CQ 12
 ///   2) Preview: BT.709  8-bit YUV 4:2:0 -> H.264 (NVENC / libx264) CQ 16

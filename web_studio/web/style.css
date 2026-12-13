@@ -665,6 +665,69 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+.cw-shared-box {
+  background: rgba(18, 22, 32, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+}
+.cw-head-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cw-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin: 0;
+}
+.cw-mode-select {
+  flex: 1;
+  min-width: 190px;
+  max-width: 320px;
+}
+.cw-options-wrap {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+.cw-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+@media (max-width: 720px) {
+  .cw-grid-4 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.guide-video-banner {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(91, 140, 255, 0.14);
+  border: 1px solid rgba(91, 140, 255, 0.45);
+  color: #cfe0ff;
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.guide-video-banner .cw-mini-num {
+  width: 54px;
+  padding: 2px 5px;
+  font-size: 11.5px;
+}
+#btnGuideVideoPrevCut.active {
+  background: rgba(91, 140, 255, 0.25);
+  border-color: var(--accent);
+  color: #e6eeff;
+}
+
 .priority-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; }
 @media (max-width: 1180px) { .priority-cards { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 720px) { .priority-cards { grid-template-columns: repeat(2, 1fr); } }

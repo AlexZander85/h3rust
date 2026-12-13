@@ -293,10 +293,18 @@
               <span data-i18n="first_key_label">開始キーフレーム</span>
               <div class="inline-controls">
                 <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="first_key" data-adj-dir="prev">前カット最後</button>
+                <button type="button" id="btnGuideVideoPrevCut" class="btn btn-xs" data-i18n="btn_guide_video_prev" data-i18n-title="btn_guide_video_prev_tip" title="前カット末尾22f（映像＋音声）を動き・音の連続アンカーとして引き継ぎ">末尾22f動+音</button>
                 <label class="btn btn-xs"><span data-i18n="btn_select">選択</span><input type="file" accept="image/*" class="hidden-file" data-upload="first_key" /></label>
               </div>
             </div>
             <div id="slot_first_key" class="mat-body empty" data-i18n="mat_empty">未設定</div>
+            <div id="guideVideoBanner" class="guide-video-banner hidden">
+              <span id="guideVideoText"></span>
+              <div class="inline-controls">
+                <input id="mGuideVideoFrames" type="number" min="5" max="124" value="22" class="cw-mini-num" title="引き継ぎフレーム数 (既定22f)" />
+                <button type="button" id="btnClearGuideVideo" class="btn btn-xs" title="解除">×</button>
+              </div>
+            </div>
           </div>
           <div class="mat-slot" data-slot="last_key">
             <div class="mat-head">
@@ -419,6 +427,43 @@
                   <option value="merge">merge</option>
                 </select>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Context Windows for Long Continuous Cuts (Auto & Manual) -->
+        <div class="cw-shared-box">
+          <div class="cw-head-row">
+            <label for="mCwMode" class="cw-title" data-i18n="m_cw_mode">長尺 Context Windows（任意・既定OFF）</label>
+            <select id="mCwMode" class="cw-mode-select">
+              <option value="off" data-i18n="m_cw_off">OFF（通常 〜362f / 15s）</option>
+              <option value="auto" data-i18n="m_cw_auto">自動（窓長超で有効 〜1569f / 65s）</option>
+              <option value="on" data-i18n="m_cw_on">ON（強制有効 〜1569f / 65s）</option>
+            </select>
+            <span id="cwWindowHint" class="badge">最大 362f</span>
+          </div>
+          <div id="cwOptionsWrap" class="cw-options-wrap hidden">
+            <div class="cw-grid-4">
+              <div class="field">
+                <label for="mCwLength" data-i18n="m_cw_length">窓長 (f)</label>
+                <input id="mCwLength" type="number" min="22" max="362" value="209" />
+              </div>
+              <div class="field">
+                <label for="mCwOverlap" data-i18n="m_cw_overlap">重なり (f)</label>
+                <input id="mCwOverlap" type="number" min="5" max="209" value="39" />
+              </div>
+              <div class="field">
+                <label for="mCwCarry" data-i18n="m_cw_carry">引継ロック (f)</label>
+                <input id="mCwCarry" type="number" min="0" max="209" value="22" />
+              </div>
+              <div class="field">
+                <label for="mCwSeqSteps" data-i18n="m_cw_seq_steps">逐次Step (空=自動)</label>
+                <input id="mCwSeqSteps" type="number" min="0" max="50" placeholder="自動" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="mCwPrompts" data-i18n="m_cw_prompts">窓ごとプロンプト（任意・空欄時は共通プロンプト／区切りは ---）</label>
+              <textarea id="mCwPrompts" rows="2" data-i18n-placeholder="m_cw_prompts_ph" placeholder="Window 1 のプロンプト&#10;---&#10;Window 2 のプロンプト（任意）"></textarea>
             </div>
           </div>
         </div>

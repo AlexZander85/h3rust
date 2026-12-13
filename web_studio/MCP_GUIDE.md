@@ -92,7 +92,7 @@
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
 | `list_presets` | システムプロンプト、自動プロファイル、モデル／LoRA 一覧、音声・強化モードを取得 | なし |
-| `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames`, `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`\|`max_quality`), `model`, `lora`, `lora_strength`, `lora_mode`, `extra_lora`, `extra_lora_strength`, `extra_lora_mode`, `extra_loras`, `seed_manual_from_auto`, `manual_params` |
+| `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames` (通常 `5..362`、Context Windows 有効時 `〜1569`), `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`\|`max_quality`), `model`, `lora`, `lora_strength`, `lora_mode`, `extra_lora`, `extra_lora_strength`, `extra_lora_mode`, `extra_loras`, `context_windows` (`off`\|`auto`\|`on`, 既定 `off`), `cw_length` (`209`), `cw_overlap` (`39`), `cw_carry` (`22`), `cw_seq_steps`, `cw_prompts`, `guide_video_take_id`, `guide_video_frames` (`22`), `seed_manual_from_auto`, `manual_params` |
 | `set_cut_materials` | キーフレーム（開始／終了／任意コマ `keys`）・参照画像・参照動画・音声を設定／追加／有効化・無効化／抽出／クリア | `slot` (`first_key`\|`last_key`\|`keys`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`enable`\|`disable`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `frame_idx`, `index`, `indices`, `strength` (既定 `1.0`), `keys`, `source_take_id`, `extract_mode`, `time_sec`, `audio_mode` |
 | `asset_prompt` | キーフレーム／参照画像／効果音ごとの生成プロンプト・ネガティブプロンプトを取得／設定（省略で取得） | `project_id`, `asset_id` (必須), `prompt`, `negative_prompt` |
 
@@ -100,6 +100,7 @@
 
 - `slot: "keys"` では 0 始まりの任意コマ番号 `frame_idx` に何枚でもキーフレームを配置できます（カットの実尺 `17k+5` コマ以上の `frame_idx` はエラー。同一 `frame_idx` の重複のみ禁止し、参照画像 `<Picture 1>` との同一画像併用は許可されます）。
 - `param_mode: "auto"` のままでも、`model`（`"auto"` / `"ref2va"` / `"fl2va"` / `diffusion_models` 配下の任意の `.safetensors` ファイル名）、`lora`（`"auto"` / `"none"` / LoRA ファイル名）、`extra_lora` / `extra_loras`（Turbo LoRA に追加併用するスタイル／モーション系 LoRA）をトップレベルまたは `manual_params` で指定できます。利用可能なファイル名は `list_presets` で確認できます。
+- 長尺の連続カットを撮る場合のみ `context_windows: "auto"` または `"on"` を指定します（既定 `"off"` で通常 362f 上限、有効時は 1569f まで対応。`cw_length`/`cw_overlap`/`cw_carry`/`cw_seq_steps`/`cw_prompts` で微調整可能）。また `guide_video_take_id`（＋ `guide_video_frames` 既定 `22`）で前カットの完了テイク末尾の映像＋音声を連続アンカーとして引き継げます。
 - `param_mode` を `"auto"` から `"manual"` へ切り替えると、現在の自動設定内容が `manual_params` の初期値に自動反映されます。
 - `first_key` に `action: "extract_prev_cut_last"` を指定すると前カットの最終フレームを、`last_key` に `action: "extract_next_cut_first"` を指定すると次カットの先頭フレームを自動抽出して設定します。
 

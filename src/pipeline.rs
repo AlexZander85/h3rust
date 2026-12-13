@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::cond_cache;
+use crate::context_window;
 use crate::cuda_mem::{GpuBuf, GpuContext, PinnedBuf};
 use crate::dit::{
     AUDIO_COND_TIMESTEP, DitAttentionMode, KeyframeCond, LoraMode, LoraSpec, MiniMaxH3Dit,
@@ -9,7 +10,8 @@ use crate::dit::{
 use crate::ffi::{self, cuda_check};
 use crate::io_media::{
     DualFfmpegPipe, load_audio_stereo_32khz, load_image_rgb_f32, load_video_rgb_f32_fps,
-    make_silence_stereo_32khz, probe_image_size, write_wav_stereo_16bit,
+    load_video_tail_rgb_and_audio, make_silence_stereo_32khz, probe_image_size,
+    write_wav_stereo_16bit,
 };
 use crate::json::{self, JsonValue};
 use crate::qwen3vl::{PromptSegment, Qwen3VL32B, VisionBlockInput};
@@ -309,6 +311,14 @@ pub struct CutRequest {
     pub first_key: Option<String>,            // frame 0 anchor (AddGuide)
     pub last_key: Option<String>,             // optional frame -1 anchor (AddGuide)
     pub guide_keys: Vec<(isize, String)>,     // repeatable arbitrary (frame_idx, path) keyframes (AddGuide; negative resolves from end)
+    pub guide_video: Option<String>,          // optional continuation anchor video (tail N frames + matching audio at frame 0)
+    pub guide_video_frames: usize,            // number of tail frames from guide_video (default 22 = 17*1+5)
+    pub context_windows: bool,                // enable optional clean-room sliding-window long-clip generation
+    pub cw_length: usize,                     // window pixel length aligned to 17k+5 (default 209)
+    pub cw_overlap: usize,                    // overlap pixel frames aligned to 17k+5 (default 39)
+    pub cw_carry_frames: usize,               // carried anchor frames during sequential phase (default 22)
+    pub cw_seq_steps: Option<usize>,          // optional sequential step count (None = auto from total_steps)
+    pub cw_prompts: Vec<String>,              // optional per-window prompts (empty = share `prompt`)
     pub dialogue_wav: Option<String>,         // dialogue audio anchored at frame 0 (AddGuide)
     pub lock_audio_wav: Option<String>,       // locked target audio latent (EP07H3LockAudio: noise_mask=0, t_a=1.0)
     pub ref_audios: Vec<String>,              // optional standalone reference audio (up to 3)
@@ -409,6 +419,14 @@ impl Default for CutRequest {
             first_key: None,
             last_key: None,
             guide_keys: Vec::new(),
+            guide_video: None,
+            guide_video_frames: context_window::DEFAULT_CW_CARRY,
+            context_windows: false,
+            cw_length: context_window::DEFAULT_CW_LENGTH,
+            cw_overlap: context_window::DEFAULT_CW_OVERLAP,
+            cw_carry_frames: context_window::DEFAULT_CW_CARRY,
+            cw_seq_steps: None,
+            cw_prompts: Vec::new(),
             dialogue_wav: None,
             lock_audio_wav: None,
             ref_audios: Vec::new(),
@@ -449,6 +467,8 @@ struct PreparedCut {
     qwen_pos_bf16: Vec<u8>,
     text_len_pos: usize,
     tags_pos: Vec<i32>,
+    /// Optional per-window Qwen3-VL embeddings when `context_windows` + `cw_prompts` are used
+    window_qwen_pos: Vec<(Vec<u8>, usize, Vec<i32>)>,
     /// Optional negative prompt conditioning when cfg > 1.0
     qwen_neg_bf16: Option<Vec<u8>>,
     text_len_neg: usize,
@@ -573,11 +593,67 @@ struct MediaPreparedCut {
     lat_w: usize,
     audio_t: usize,
     prompt_segments: Vec<PromptSegment>,
+    window_prompt_segments: Vec<Vec<PromptSegment>>,
     keyframes: Vec<KeyframeCond>,
     refs: Vec<RefBlock>,
     cond_video_rows: Vec<f32>,
     cond_audio_rows: Vec<f32>,
     locked_audio_latent: Option<Vec<f32>>,
+}
+
+/// Append 2-fps Qwen3-VL 2-frame `<Video N>` vision blocks for frame slice `[f_lo, f_hi)`
+/// using window-local timestamps starting at `<0.0 seconds>`.
+fn append_ref_video_qwen_segments(
+    dst: &mut Vec<PromptSegment>,
+    vid_idx: usize,
+    frames_rgb: &[f32],
+    cw: usize,
+    ch: usize,
+    fps: usize,
+    f_lo: usize,
+    f_hi: usize,
+) {
+    let frame_elems = cw * ch * 3;
+    let step = (fps / 2).max(1);
+    let mut sample_idx: Vec<usize> = (f_lo..f_hi).step_by(step).collect();
+    if sample_idx.is_empty() {
+        sample_idx.push(f_lo);
+    }
+    let mut timestamps: Vec<f64> = (0..sample_idx.len()).map(|i| i as f64 / 2.0).collect();
+    if sample_idx.len() % 2 == 1 {
+        sample_idx.push(*sample_idx.last().unwrap());
+        timestamps.push(*timestamps.last().unwrap());
+    }
+    dst.push(PromptSegment::Text(format!("<Video {}>: ", vid_idx)));
+    for pair in (0..sample_idx.len()).step_by(2) {
+        let block_ts = (timestamps[pair] + timestamps[pair + 1]) / 2.0;
+        dst.push(PromptSegment::Text(format!("<{:.1} seconds>", block_ts)));
+        let f0 = sample_idx[pair];
+        let f1 = sample_idx[pair + 1];
+        let mut pair_rgb = Vec::with_capacity(frame_elems * 2);
+        pair_rgb.extend_from_slice(&frames_rgb[f0 * frame_elems..(f0 + 1) * frame_elems]);
+        pair_rgb.extend_from_slice(&frames_rgb[f1 * frame_elems..(f1 + 1) * frame_elems]);
+        dst.push(PromptSegment::Vision(VisionBlockInput {
+            frames_hwc: pair_rgb,
+            num_frames: 2,
+            height: ch,
+            width: cw,
+        }));
+    }
+}
+
+fn push_prompt_seg(
+    seg: PromptSegment,
+    global_segs: &mut Vec<PromptSegment>,
+    win_segs: &mut [Vec<PromptSegment>],
+) {
+    if win_segs.is_empty() {
+        global_segs.push(seg);
+    } else {
+        for ws in win_segs.iter_mut() {
+            ws.push(seg.clone());
+        }
+    }
 }
 
 /// Pre-patchify condition video rows and pack condition audio rows in exact PackedLayout order,
@@ -695,7 +771,23 @@ fn prepare_cut_media(
     let lat_h = req.height / 16;
     let lat_w = req.width / 16;
 
+    let cw_windows = if req.context_windows && frame_count > req.cw_length {
+        let w = context_window::plan_context_windows(
+            frame_count,
+            req.fps,
+            req.cw_length,
+            req.cw_overlap,
+            req.cw_carry_frames,
+        )?;
+        if w.len() >= 2 { Some(w) } else { None }
+    } else {
+        None
+    };
     let mut prompt_segments: Vec<PromptSegment> = Vec::new();
+    let mut window_prompt_segments: Vec<Vec<PromptSegment>> = match cw_windows {
+        Some(ref wins) => vec![Vec::new(); wins.len()],
+        None => Vec::new(),
+    };
     let mut keyframes: Vec<KeyframeCond> = Vec::new();
     let mut refs: Vec<RefBlock> = Vec::new();
 
@@ -766,13 +858,21 @@ fn prepare_cut_media(
                 (lat, rgb)
             };
 
-            prompt_segments.push(PromptSegment::Text(format!("<Picture {}>: ", pic_idx)));
-            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
-                frames_hwc: rgb,
-                num_frames: 1,
-                height: th,
-                width: tw,
-            }));
+            push_prompt_seg(
+                PromptSegment::Text(format!("<Picture {}>: ", pic_idx)),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
+            push_prompt_seg(
+                PromptSegment::Vision(VisionBlockInput {
+                    frames_hwc: rgb,
+                    num_frames: 1,
+                    height: th,
+                    width: tw,
+                }),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
             if !latent.is_empty() {
                 refs.push(RefBlock::Image {
                     latent,
@@ -817,33 +917,45 @@ fn prepare_cut_media(
 
             if paired_audio.is_some() {
                 aud_idx += 1;
-                prompt_segments.push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+                push_prompt_seg(
+                    PromptSegment::Text(format!("<Audio {}>: ", aud_idx)),
+                    &mut prompt_segments,
+                    &mut window_prompt_segments,
+                );
             }
 
-            // Sample at 2 fps (every fps/2 = 12 frames) for Qwen vision 2-frame blocks
-            let step = (req.fps / 2).max(1);
-            let mut sample_idx: Vec<usize> = (0..n).step_by(step).collect();
-            let mut timestamps: Vec<f64> = (0..sample_idx.len()).map(|i| i as f64 / 2.0).collect();
-            if sample_idx.len() % 2 == 1 {
-                sample_idx.push(*sample_idx.last().unwrap());
-                timestamps.push(*timestamps.last().unwrap());
-            }
-
-            prompt_segments.push(PromptSegment::Text(format!("<Video {}>: ", vid_idx)));
-            for pair in (0..sample_idx.len()).step_by(2) {
-                let block_ts = (timestamps[pair] + timestamps[pair + 1]) / 2.0;
-                prompt_segments.push(PromptSegment::Text(format!("<{:.1} seconds>", block_ts)));
-                let f0 = sample_idx[pair];
-                let f1 = sample_idx[pair + 1];
-                let mut pair_rgb = Vec::with_capacity(frame_elems * 2);
-                pair_rgb.extend_from_slice(&frames_rgb[f0 * frame_elems..(f0 + 1) * frame_elems]);
-                pair_rgb.extend_from_slice(&frames_rgb[f1 * frame_elems..(f1 + 1) * frame_elems]);
-                prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
-                    frames_hwc: pair_rgb,
-                    num_frames: 2,
-                    height: ch,
-                    width: cw,
-                }));
+            // Sample at 2 fps (every fps/2 = 12 frames) for Qwen vision 2-frame blocks.
+            // In multi-window Context Windows mode, slice each window's Qwen <Video> vision blocks
+            // strictly to that window's temporal span [f_start, f_end) with window-local timestamps!
+            if let Some(ref wins) = cw_windows {
+                let denom = frame_count.max(1) as f64;
+                for (wi, w) in wins.iter().enumerate() {
+                    let r0 = (w.f_start as f64 / denom).clamp(0.0, 1.0);
+                    let r1 = (w.f_end as f64 / denom).clamp(r0, 1.0);
+                    let f_lo = ((n as f64 * r0).floor() as usize).min(n.saturating_sub(1));
+                    let f_hi = ((n as f64 * r1).ceil() as usize).clamp(f_lo + 1, n);
+                    append_ref_video_qwen_segments(
+                        &mut window_prompt_segments[wi],
+                        vid_idx,
+                        &frames_rgb,
+                        cw,
+                        ch,
+                        req.fps,
+                        f_lo,
+                        f_hi,
+                    );
+                }
+            } else {
+                append_ref_video_qwen_segments(
+                    &mut prompt_segments,
+                    vid_idx,
+                    &frames_rgb,
+                    cw,
+                    ch,
+                    req.fps,
+                    0,
+                    n,
+                );
             }
 
             if vvae.is_some() || req.cond_cache_dir.is_some() {
@@ -889,7 +1001,11 @@ fn prepare_cut_media(
         // 3. Standalone reference audio (up to 3)
         for aud_path in &req.ref_audios {
             aud_idx += 1;
-            prompt_segments.push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+            push_prompt_seg(
+                PromptSegment::Text(format!("<Audio {}>: ", aud_idx)),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
             if let Some(av) = avae {
                 let (l, r) = load_audio_stereo_32khz(aud_path, None)?;
                 let (az, at) = av.encode_audio(ctx, &l, &r);
@@ -960,13 +1076,21 @@ fn prepare_cut_media(
         let cover_crop = !req.is_fl2va_mode; // AddGuide uses center cover-crop; FL2VA stretches first_frame
         let (lat, rgb) = encode_keyframe_image(fk_path, cover_crop, cache)?;
         if req.is_fl2va_mode && !has_ref_items {
-            prompt_segments.push(PromptSegment::Text("<Picture 1>: ".to_string()));
-            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
-                frames_hwc: rgb,
-                num_frames: 1,
-                height: req.height,
-                width: req.width,
-            }));
+            push_prompt_seg(
+                PromptSegment::Text("<Picture 1>: ".to_string()),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
+            push_prompt_seg(
+                PromptSegment::Vision(VisionBlockInput {
+                    frames_hwc: rgb,
+                    num_frames: 1,
+                    height: req.height,
+                    width: req.width,
+                }),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
         }
         start_kf_video = Some((lat, 1, lat_h, lat_w));
     }
@@ -976,13 +1100,21 @@ fn prepare_cut_media(
         let (lat, rgb) = encode_keyframe_image(lk_path, cover_crop, cache)?;
         if req.is_fl2va_mode && !has_ref_items {
             let idx = if req.first_key.is_some() { 2 } else { 1 };
-            prompt_segments.push(PromptSegment::Text(format!("<Picture {}>: ", idx)));
-            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
-                frames_hwc: rgb,
-                num_frames: 1,
-                height: req.height,
-                width: req.width,
-            }));
+            push_prompt_seg(
+                PromptSegment::Text(format!("<Picture {}>: ", idx)),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
+            push_prompt_seg(
+                PromptSegment::Vision(VisionBlockInput {
+                    frames_hwc: rgb,
+                    num_frames: 1,
+                    height: req.height,
+                    width: req.width,
+                }),
+                &mut prompt_segments,
+                &mut window_prompt_segments,
+            );
         }
         end_kf_video = Some((lat, 1, lat_h, lat_w));
     }
@@ -1020,6 +1152,55 @@ fn prepare_cut_media(
             z
         };
         start_kf_audio = Some((az, audio_t));
+    }
+
+    // 4a. Optional continuation anchor video (--guide-video <prev.mp4> --guide-video-frames 22):
+    // Encodes the final N frames (aligned to 17k+5) + matching tail audio as frame-0 multi-frame guide.
+    if let Some(ref gv_path) = req.guide_video {
+        let vv = vvae.ok_or("Video VAE required for --guide-video")?;
+        let target_tail = align_frame_count(req.guide_video_frames.max(5));
+        let (tail_rgb, actual_f, tail_audio) =
+            load_video_tail_rgb_and_audio(gv_path, req.width, req.height, req.fps as f64, target_tail)?;
+        let use_f = align_frame_count_down(actual_f).max(1);
+        let frame_elems = req.width * req.height * 3;
+        let rgb_slice = &tail_rgb[(actual_f - use_f) * frame_elems..];
+        let (gv_lat, gv_vt, gv_lh, gv_lw) = vv.encode_video(ctx, rgb_slice, use_f, req.height, req.width);
+        assert_eq!((gv_lh, gv_lw), (lat_h, lat_w));
+        let gv_audio = if start_kf_audio.is_none() && req.lock_audio_wav.is_none() {
+            if let (Some(av), Some((al, ar))) = (avae, tail_audio) {
+                let target_aud_t = ((use_f as f64 / req.fps.max(1) as f64) * 40.0).round() as usize;
+                let (mut az, mut at) = av.encode_audio(ctx, &al, &ar);
+                if target_aud_t > 0 && at > target_aud_t {
+                    let mut cropped = vec![0.0f32; 32 * 2 * target_aud_t];
+                    for c in 0..32 {
+                        for ch in 0..2 {
+                            let s = (c * 2 + ch) * at + (at - target_aud_t);
+                            let d = (c * 2 + ch) * target_aud_t;
+                            cropped[d..d + target_aud_t].copy_from_slice(&az[s..s + target_aud_t]);
+                        }
+                    }
+                    az = cropped;
+                    at = target_aud_t;
+                }
+                if at > 0 { Some((az, at)) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        println!(
+            "  [{}] Guide video anchor: {} ({}f -> {} video latents, audio={})",
+            req.id,
+            gv_path,
+            use_f,
+            gv_vt,
+            gv_audio.as_ref().map(|(_, t)| format!("{}t", t)).unwrap_or_else(|| "none".into())
+        );
+        start_kf_video = Some((gv_lat, gv_vt, gv_lh, gv_lw));
+        if gv_audio.is_some() {
+            start_kf_audio = gv_audio;
+        }
     }
 
     if start_kf_video.is_some() || start_kf_audio.is_some() {
@@ -1080,8 +1261,19 @@ fn prepare_cut_media(
         None
     };
 
-    // Append raw user prompt text
-    prompt_segments.push(PromptSegment::Text(req.prompt.clone()));
+    // Append raw user prompt text (or per-window prompt texts in multi-window Context Windows mode)
+    if window_prompt_segments.is_empty() {
+        prompt_segments.push(PromptSegment::Text(req.prompt.clone()));
+    } else {
+        for (wi, wsegs) in window_prompt_segments.iter_mut().enumerate() {
+            let wp = if !req.cw_prompts.is_empty() {
+                &req.cw_prompts[wi.min(req.cw_prompts.len() - 1)]
+            } else {
+                &req.prompt
+            };
+            wsegs.push(PromptSegment::Text(wp.clone()));
+        }
+    }
 
     let (cond_video_rows, cond_audio_rows) = build_cond_rows(
         &keyframes,
@@ -1099,6 +1291,7 @@ fn prepare_cut_media(
         lat_w,
         audio_t,
         prompt_segments,
+        window_prompt_segments,
         keyframes,
         refs,
         cond_video_rows,
@@ -1114,12 +1307,32 @@ fn encode_cut_qwen(
     tok: &QwenTokenizer,
     m: MediaPreparedCut,
 ) -> PreparedCut {
-    let pos_cond = qwen.encode(ctx, tok, &m.prompt_segments);
-    let mut qwen_pos_bf16 = vec![0u8; pos_cond.seq_len * 5120 * 2];
-    pos_cond
-        .hidden_bf16
-        .copy_to_host(&mut qwen_pos_bf16, ctx.compute_stream());
-    ctx.sync();
+    let (qwen_pos_bf16, text_len_pos, tags_pos, window_qwen_pos) = if !m.window_prompt_segments.is_empty() {
+        let mut wq = Vec::with_capacity(m.window_prompt_segments.len());
+        for (wi, segs) in m.window_prompt_segments.iter().enumerate() {
+            let wcond = qwen.encode(ctx, tok, segs);
+            let mut wbuf = vec![0u8; wcond.seq_len * 5120 * 2];
+            wcond
+                .hidden_bf16
+                .copy_to_host(&mut wbuf, ctx.compute_stream());
+            ctx.sync();
+            println!(
+                "  [{}] Encoded CW window #{} prompt ({} tokens, window-sliced)",
+                m.req.id, wi, wcond.seq_len
+            );
+            wq.push((wbuf, wcond.seq_len, wcond.token_tags));
+        }
+        let (fb_buf, fb_len, fb_tags) = wq[0].clone();
+        (fb_buf, fb_len, fb_tags, wq)
+    } else {
+        let pos_cond = qwen.encode(ctx, tok, &m.prompt_segments);
+        let mut buf = vec![0u8; pos_cond.seq_len * 5120 * 2];
+        pos_cond
+            .hidden_bf16
+            .copy_to_host(&mut buf, ctx.compute_stream());
+        ctx.sync();
+        (buf, pos_cond.seq_len, pos_cond.token_tags, Vec::new())
+    };
 
     let (qwen_neg_bf16, text_len_neg, tags_neg) = if m.req.cfg > 1.001 {
         let neg_text = m.req.negative_prompt.as_deref().unwrap_or("");
@@ -1143,8 +1356,9 @@ fn encode_cut_qwen(
         lat_w: m.lat_w,
         audio_t: m.audio_t,
         qwen_pos_bf16,
-        text_len_pos: pos_cond.seq_len,
-        tags_pos: pos_cond.token_tags,
+        text_len_pos,
+        tags_pos,
+        window_qwen_pos,
         qwen_neg_bf16,
         text_len_neg,
         tags_neg,
@@ -1156,6 +1370,798 @@ fn encode_cut_qwen(
     }
 }
 
+/// Clean-room 2-phase sliding-window sampling for long clips (`frame_count > cw_length`):
+///   - Phase 1 (`0..seq_steps`): Sequential window-by-window denoising with exact trajectory carry-locking
+///     on the overlap prefix (`carry_v` video + `ov_a` audio) followed by linear ramp blending on `[carry_v..ov_v)`.
+///   - Phase 2 (`seq_steps..total_steps`): Joint MultiDiffusion pyramid-weighted latent fusion across all
+///     windows at each tail step, followed by a unified global sampler step.
+fn sample_cut_context_windows(
+    ctx: &GpuContext,
+    dit: &MiniMaxH3Dit,
+    prep: &PreparedCut,
+) -> Result<Option<SampledCut>, String> {
+    let req = &prep.req;
+    let windows = context_window::plan_context_windows(
+        prep.frame_count,
+        req.fps,
+        req.cw_length,
+        req.cw_overlap,
+        req.cw_carry_frames,
+    )?;
+    if windows.len() <= 1 {
+        println!(
+            "  [{}] Context Windows enabled but {}f <= cw_length={}f -> using single-pass sampling",
+            req.id, prep.frame_count, req.cw_length
+        );
+        return Ok(None);
+    }
+
+    let stream = ctx.compute_stream();
+    let sigmas = if let Some(ref ms) = req.manual_sigmas {
+        ms.clone()
+    } else {
+        sampler::apply_denoise(&req.scheduler, req.shift_video, req.steps, req.denoise)
+    };
+    let total_steps = sigmas.len() - 1;
+    let seq_steps = req
+        .cw_seq_steps
+        .unwrap_or_else(|| context_window::default_seq_steps(total_steps))
+        .min(total_steps);
+
+    let hw = prep.lat_h * prep.lat_w;
+    let n_v = 24 * prep.latent_t * hw;
+    let n_a = 32 * 2 * prep.audio_t;
+    let lock_audio = prep.locked_audio_latent.is_some();
+
+    // Initialize full-length noise buffers
+    let mut torch_rng = TorchCpuRng::new(req.seed);
+    let mut seed_rng = SeedRng::new(req.seed);
+    let mut vx = if let Some(ref p) = req.init_noise_v_path {
+        let v = read_f32_bin(p)?;
+        assert_eq!(v.len(), n_v, "init_noise_v length mismatch");
+        v
+    } else if req.use_torch_rng {
+        torch_rng.randn_vec(n_v)
+    } else {
+        seed_rng.randn_vec(n_v)
+    };
+    let mut ax = if let Some(ref locked) = prep.locked_audio_latent {
+        assert_eq!(locked.len(), n_a, "locked_audio_latent length mismatch");
+        locked.clone()
+    } else if let Some(ref p) = req.init_noise_a_path {
+        let a = read_f32_bin(p)?;
+        assert_eq!(a.len(), n_a, "init_noise_a length mismatch");
+        a
+    } else if req.use_torch_rng {
+        torch_rng.randn_vec(n_a)
+    } else {
+        seed_rng.randn_vec(n_a)
+    };
+
+    let s0 = sigmas[0] as f32;
+    if (s0 - 1.0).abs() > 1e-6 {
+        for v in &mut vx {
+            *v *= s0;
+        }
+        if !lock_audio {
+            for a in &mut ax {
+                *a *= s0;
+            }
+        }
+    }
+
+    // Refine default positive embedding + optional per-window prompt embeddings ONCE
+    let refine_qwen = |bytes: &[u8], tlen: usize| -> GpuBuf {
+        let q = GpuBuf::alloc(bytes.len());
+        q.copy_from_host(bytes, stream);
+        dit.preprocess_text_embeds(ctx, &q, tlen)
+    };
+    let mut win_refined_pos: Vec<(GpuBuf, usize, Vec<i32>)> = Vec::new();
+    for (bytes, tlen, tags) in &prep.window_qwen_pos {
+        win_refined_pos.push((refine_qwen(bytes, *tlen), *tlen, tags.clone()));
+    }
+    let default_refined_pos: Option<GpuBuf> = if win_refined_pos.is_empty() {
+        Some(refine_qwen(&prep.qwen_pos_bf16, prep.text_len_pos))
+    } else {
+        None
+    };
+    let refined_neg = prep
+        .qwen_neg_bf16
+        .as_ref()
+        .map(|bytes| refine_qwen(bytes, prep.text_len_neg));
+
+    // Build per-window static conditioning layouts + RoPE tables
+    struct WinCond {
+        text_slot: Option<usize>, // index into win_refined_pos, or None -> default_refined_pos
+        tlen: usize,
+        kf_w: Vec<KeyframeCond>,
+        refs_w: Vec<RefBlock>,
+        layout_pos: PackedLayout,
+        rope_pos: GpuBuf,
+        layout_neg: Option<PackedLayout>,
+        rope_neg: Option<GpuBuf>,
+        cond_v: Vec<f32>,
+        cond_a: Vec<f32>,
+        v_weights: Vec<f32>,
+        a_weights: Vec<f32>,
+    }
+
+    let mut win_conds: Vec<WinCond> = Vec::with_capacity(windows.len());
+    for (wi, w) in windows.iter().enumerate() {
+        let text_slot = if win_refined_pos.is_empty() {
+            None
+        } else {
+            Some(wi.min(win_refined_pos.len() - 1))
+        };
+        let tlen = match text_slot {
+            Some(si) => win_refined_pos[si].1,
+            None => prep.text_len_pos,
+        };
+        let kf_w = context_window::filter_keyframes_for_window(
+            &prep.keyframes,
+            w.f_start,
+            w.f_end,
+            w.v_len,
+            w.a_len,
+        );
+        let refs_w = context_window::slice_refs_for_window(
+            &prep.refs,
+            w.f_start,
+            w.f_end,
+            prep.frame_count,
+        );
+        let (cond_v, cond_a) = build_cond_rows(
+            &kf_w,
+            &refs_w,
+            req.visual_cond_noise_aug,
+            req.audio_cond_noise_aug,
+            req.seed,
+        );
+        let layout_pos = PackedLayout::build(
+            tlen,
+            w.v_len,
+            prep.lat_h,
+            prep.lat_w,
+            w.a_len,
+            &kf_w,
+            &refs_w,
+        );
+        let rope_pos = dit.build_rope_table_gpu(ctx, &layout_pos);
+        let (layout_neg, rope_neg) = if refined_neg.is_some() {
+            let ln = PackedLayout::build(
+                prep.text_len_neg,
+                w.v_len,
+                prep.lat_h,
+                prep.lat_w,
+                w.a_len,
+                &[],
+                &[],
+            );
+            let rn = dit.build_rope_table_gpu(ctx, &ln);
+            (Some(ln), Some(rn))
+        } else {
+            (None, None)
+        };
+        win_conds.push(WinCond {
+            text_slot,
+            tlen,
+            kf_w,
+            refs_w,
+            layout_pos,
+            rope_pos,
+            layout_neg,
+            rope_neg,
+            cond_v,
+            cond_a,
+            v_weights: context_window::pyramid_weights(w.v_len),
+            a_weights: context_window::pyramid_weights(w.a_len),
+        });
+    }
+
+    // Build attention mode helper identical to single-pass sampling
+    let eff_pv_skip_log2 = if req.pv_skip_log2 > -100.0 {
+        req.pv_skip_log2
+    } else if cfg!(feature = "hip") {
+        std::env::var("H3_RDNA4_PV_SKIP")
+            .ok()
+            .and_then(|raw| {
+                let s = raw.trim().to_ascii_lowercase();
+                if s.is_empty() || s == "0" || s == "false" || s == "off" || s == "no" {
+                    None
+                } else if s == "1" || s == "true" || s == "on" || s == "safe" {
+                    Some(-12.0f32)
+                } else {
+                    s.parse::<f32>().ok().filter(|&v| v > -100.0 && v <= 0.0)
+                }
+            })
+            .unwrap_or(-1000.0f32)
+    } else {
+        -1000.0f32
+    };
+    let detail_fp8_mode = match req.fp8_pv_mode {
+        Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16 => 2,
+        Fp8PvMode::All => 1,
+        Fp8PvMode::Step0Only | Fp8PvMode::Off => 0,
+    };
+    let detail_pv_skip = if matches!(req.fp8_pv_mode, Fp8PvMode::Step0Only | Fp8PvMode::Off) {
+        -1000.0f32
+    } else {
+        eff_pv_skip_log2
+    };
+    let base_attn = if req.use_sparse_attn {
+        DitAttentionMode::SparseInt8 {
+            tau: req.sparse_tau,
+            always_dense_head_blocks: req.dense_head_blocks,
+            reuse_first_token_kv: true,
+            fp8_mode: detail_fp8_mode,
+            pv_skip_log2: detail_pv_skip,
+            previz_band_sec: req.previz_band_sec,
+        }
+    } else {
+        DitAttentionMode::ExactBf16
+    };
+    let step_attn_for = |step: usize| -> DitAttentionMode {
+        let is_final = step + 1 == total_steps;
+        if req.use_sparse_attn
+            && matches!(req.fp8_pv_mode, Fp8PvMode::Fp8QkPvDetailBf16)
+            && is_final
+        {
+            DitAttentionMode::SparseInt8 {
+                tau: req.sparse_tau,
+                always_dense_head_blocks: req.dense_head_blocks,
+                reuse_first_token_kv: true,
+                fp8_mode: 0,
+                pv_skip_log2: -1000.0,
+                previz_band_sec: req.previz_band_sec,
+            }
+        } else if req.use_sparse_attn && step == 0 {
+            let s0_fp8 = match req.fp8_pv_mode {
+                Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16 => 2,
+                Fp8PvMode::Step0Only | Fp8PvMode::All => 1,
+                Fp8PvMode::Off => 0,
+            };
+            let s0_skip = if matches!(req.fp8_pv_mode, Fp8PvMode::Off) {
+                -1000.0f32
+            } else {
+                eff_pv_skip_log2
+            };
+            DitAttentionMode::SparseInt8 {
+                tau: if req.dense_first_step { 0.0 } else { req.sparse_tau },
+                always_dense_head_blocks: req.dense_head_blocks,
+                reuse_first_token_kv: true,
+                fp8_mode: s0_fp8,
+                pv_skip_log2: s0_skip,
+                previz_band_sec: if req.dense_first_step { 0.0 } else { req.previz_band_sec },
+            }
+        } else {
+            base_attn.clone()
+        }
+    };
+
+    let run_window_denoised = |wi: usize,
+                               step: usize,
+                               sigma: f64,
+                               vx_w: &[f32],
+                               ax_w: &[f32],
+                               seq_override: Option<(&PackedLayout, &GpuBuf, &[f32], &[f32])>|
+     -> Result<(Vec<f32>, Vec<f32>), String> {
+        let w = &windows[wi];
+        let wc = &win_conds[wi];
+        let s_attn = step_attn_for(step);
+        let (ref_pos, tags_pos): (&GpuBuf, &[i32]) = match wc.text_slot {
+            Some(si) => (&win_refined_pos[si].0, &win_refined_pos[si].2),
+            None => (default_refined_pos.as_ref().unwrap(), &prep.tags_pos),
+        };
+        let (lp, rp, cv_slice, ca_slice) = match seq_override {
+            Some((ol, or, ocv, oca)) => (ol, or, ocv, oca),
+            None => (&wc.layout_pos, &wc.rope_pos, wc.cond_v.as_slice(), wc.cond_a.as_slice()),
+        };
+        let cv = if cv_slice.is_empty() { None } else { Some(cv_slice) };
+        let ca = if ca_slice.is_empty() { None } else { Some(ca_slice) };
+
+        let (mut vel_v, mut vel_a) = dit.forward_step(
+            ctx,
+            lp,
+            rp,
+            vx_w,
+            w.v_len,
+            prep.lat_h,
+            prep.lat_w,
+            ax_w,
+            w.a_len,
+            ref_pos,
+            tags_pos,
+            cv,
+            ca,
+            sigma,
+            req.shift_video,
+            req.shift_audio,
+            true,
+            lock_audio,
+            req.visual_cond_noise_aug,
+            req.audio_cond_noise_aug,
+            &s_attn,
+        );
+        crate::cuda_mem::check_cancelled(&format!("CW W{} step {}/{}", wi, step + 1, total_steps))?;
+
+        if req.cfg > 1.001 {
+            let (uv, ua) = dit.forward_step(
+                ctx,
+                wc.layout_neg.as_ref().unwrap(),
+                wc.rope_neg.as_ref().unwrap(),
+                vx_w,
+                w.v_len,
+                prep.lat_h,
+                prep.lat_w,
+                ax_w,
+                w.a_len,
+                refined_neg.as_ref().unwrap(),
+                &prep.tags_neg,
+                None,
+                None,
+                sigma,
+                req.shift_video,
+                req.shift_audio,
+                true,
+                lock_audio,
+                req.visual_cond_noise_aug,
+                req.audio_cond_noise_aug,
+                &s_attn,
+            );
+            crate::cuda_mem::check_cancelled(&format!("CW CFG W{} step {}/{}", wi, step + 1, total_steps))?;
+            let cfg = req.cfg;
+            for i in 0..vel_v.len() {
+                vel_v[i] = uv[i] + cfg * (vel_v[i] - uv[i]);
+            }
+            if !lock_audio {
+                for i in 0..vel_a.len() {
+                    vel_a[i] = ua[i] + cfg * (vel_a[i] - ua[i]);
+                }
+            }
+        }
+        let mut den_v = vec![0.0f32; vx_w.len()];
+        let mut den_a = vec![0.0f32; ax_w.len()];
+        sampler::const_calculate_denoised(vx_w, &vel_v, sigma as f32, &mut den_v);
+        if !lock_audio {
+            sampler::const_calculate_denoised(ax_w, &vel_a, sigma as f32, &mut den_a);
+        }
+        Ok((den_v, den_a))
+    };
+
+    println!(
+        "  [{}] Context Windows: {} windows ({}f @ {}fps, cl={}f/ov={}f/carry={}f, seq={}+joint={} steps, {}x{}, per_win_prompts={})",
+        req.id,
+        windows.len(),
+        prep.frame_count,
+        req.fps,
+        req.cw_length,
+        req.cw_overlap,
+        req.cw_carry_frames,
+        seq_steps,
+        total_steps - seq_steps,
+        req.width,
+        req.height,
+        win_refined_pos.len()
+    );
+
+    let t_samp = Instant::now();
+
+    // PHASE 1: Sequential carry-anchor steps (0..seq_steps)
+    if seq_steps > 0 {
+        let mut prev_v_traj: Vec<Vec<f32>> = Vec::new();
+        let mut prev_a_traj: Vec<Vec<f32>> = Vec::new();
+        // Clean x0 denoised carry prediction from Window (wi - 1) -> fed as frame-0 KeyframeCond
+        // during Window wi's Phase 1 so Window wi sees the exact previous world/palette/motion from Step 1!
+        let mut prev_clean_carry: Option<(Vec<f32>, usize, Option<(Vec<f32>, usize)>)> = None;
+        let carry_a_target = temporal_shape(req.cw_carry_frames.max(5), req.fps).2;
+        for wi in 0..windows.len() {
+            let w = &windows[wi];
+            let wc = &win_conds[wi];
+            let mut vx_w = context_window::slice_video_latent(&vx, prep.latent_t, hw, w.v_start, w.v_len);
+            let mut ax_w = context_window::slice_audio_latent(&ax, prep.audio_t, w.a_start, w.a_len);
+
+            // Build Phase-1-only augmented KeyframeCond from previous window's clean x0 tail
+            let seq_cond_override: Option<(PackedLayout, GpuBuf, Vec<f32>, Vec<f32>)> =
+                if wi > 0 && w.carry_v_from_prev > 0 {
+                    if let Some((ref cv_lat, cv_t, ref ca_opt)) = prev_clean_carry {
+                        let has_user_f0 = wc.kf_w.iter().any(|k| k.resolved_frame_index == 0);
+                        if !has_user_f0 {
+                            let mut kf_aug = Vec::with_capacity(wc.kf_w.len() + 1);
+                            kf_aug.push(KeyframeCond {
+                                resolved_frame_index: 0,
+                                video_latent: Some((cv_lat.clone(), cv_t, prep.lat_h, prep.lat_w)),
+                                audio_latent: ca_opt.clone(),
+                            });
+                            kf_aug.extend(wc.kf_w.iter().map(|k| KeyframeCond {
+                                resolved_frame_index: k.resolved_frame_index,
+                                video_latent: k.video_latent.clone(),
+                                audio_latent: k.audio_latent.clone(),
+                            }));
+                            let (ocv, oca) = build_cond_rows(
+                                &kf_aug,
+                                &wc.refs_w,
+                                req.visual_cond_noise_aug,
+                                req.audio_cond_noise_aug,
+                                req.seed,
+                            );
+                            let ol = PackedLayout::build(
+                                wc.tlen,
+                                w.v_len,
+                                prep.lat_h,
+                                prep.lat_w,
+                                w.a_len,
+                                &kf_aug,
+                                &wc.refs_w,
+                            );
+                            let or = dit.build_rope_table_gpu(ctx, &ol);
+                            Some((ol, or, ocv, oca))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            if wi > 0 {
+                if w.carry_v_from_prev > 0 {
+                    context_window::copy_video_latent_range(
+                        &mut vx_w,
+                        w.v_len,
+                        0,
+                        &prev_v_traj[0],
+                        w.carry_v_from_prev,
+                        0,
+                        w.carry_v_from_prev,
+                        hw,
+                    );
+                }
+                if !lock_audio && w.ov_a_from_prev > 0 {
+                    context_window::copy_audio_latent_range(
+                        &mut ax_w,
+                        w.a_len,
+                        0,
+                        &prev_a_traj[0],
+                        w.ov_a_from_prev,
+                        0,
+                        w.ov_a_from_prev,
+                    );
+                }
+            }
+
+            let next_carry_v = if wi + 1 < windows.len() {
+                windows[wi + 1].carry_v_from_prev
+            } else {
+                0
+            };
+            let next_v_off = if wi + 1 < windows.len() {
+                windows[wi + 1].v_start - w.v_start
+            } else {
+                0
+            };
+            let next_ov_a = if wi + 1 < windows.len() {
+                windows[wi + 1].ov_a_from_prev
+            } else {
+                0
+            };
+            let next_a_off = if wi + 1 < windows.len() {
+                windows[wi + 1].a_start - w.a_start
+            } else {
+                0
+            };
+
+            let mut next_v_traj: Vec<Vec<f32>> = Vec::with_capacity(seq_steps + 1);
+            let mut next_a_traj: Vec<Vec<f32>> = Vec::with_capacity(seq_steps + 1);
+            if next_carry_v > 0 {
+                next_v_traj.push(context_window::slice_video_latent(&vx_w, w.v_len, hw, next_v_off, next_carry_v));
+            }
+            if !lock_audio && next_ov_a > 0 {
+                next_a_traj.push(context_window::slice_audio_latent(&ax_w, w.a_len, next_a_off, next_ov_a));
+            }
+
+            let mut old_den_v_w: Option<Vec<f32>> = None;
+            let mut old_den_a_w: Option<Vec<f32>> = None;
+            let mut old_sigma_down_w = sigmas[0];
+            let mut sigma_prev_w = sigmas[0];
+
+            let mut last_den_v_w: Option<Vec<f32>> = None;
+            let mut last_den_a_w: Option<Vec<f32>> = None;
+            let seq_ov_ref = seq_cond_override
+                .as_ref()
+                .map(|(ol, or, ocv, oca)| (ol, or, ocv.as_slice(), oca.as_slice()));
+
+            for step in 0..seq_steps {
+                let sigma = sigmas[step];
+                let sigma_next = sigmas[step + 1];
+                let t_s = Instant::now();
+                let (den_v_w, den_a_w) =
+                    run_window_denoised(wi, step, sigma, &vx_w, &ax_w, seq_ov_ref)?;
+
+                if req.sampler == "euler" {
+                    sampler::euler_step(&mut vx_w, &den_v_w, sigma, sigma_next);
+                    if !lock_audio {
+                        sampler::euler_step(&mut ax_w, &den_a_w, sigma, sigma_next);
+                    }
+                } else {
+                    sampler::res_multistep_step(
+                        &mut vx_w,
+                        &den_v_w,
+                        old_den_v_w.as_deref(),
+                        sigma,
+                        sigma_next,
+                        sigma_prev_w,
+                        old_sigma_down_w,
+                    );
+                    if !lock_audio {
+                        sampler::res_multistep_step(
+                            &mut ax_w,
+                            &den_a_w,
+                            old_den_a_w.as_deref(),
+                            sigma,
+                            sigma_next,
+                            sigma_prev_w,
+                            old_sigma_down_w,
+                        );
+                    }
+                }
+
+                // Re-lock carried trajectory prefix to Window (wi - 1)'s exact trajectory at step + 1
+                if wi > 0 {
+                    if w.carry_v_from_prev > 0 {
+                        context_window::copy_video_latent_range(
+                            &mut vx_w,
+                            w.v_len,
+                            0,
+                            &prev_v_traj[step + 1],
+                            w.carry_v_from_prev,
+                            0,
+                            w.carry_v_from_prev,
+                            hw,
+                        );
+                    }
+                    if !lock_audio && w.ov_a_from_prev > 0 {
+                        context_window::copy_audio_latent_range(
+                            &mut ax_w,
+                            w.a_len,
+                            0,
+                            &prev_a_traj[step + 1],
+                            w.ov_a_from_prev,
+                            0,
+                            w.ov_a_from_prev,
+                        );
+                    }
+                }
+
+                if next_carry_v > 0 {
+                    next_v_traj.push(context_window::slice_video_latent(&vx_w, w.v_len, hw, next_v_off, next_carry_v));
+                }
+                if !lock_audio && next_ov_a > 0 {
+                    next_a_traj.push(context_window::slice_audio_latent(&ax_w, w.a_len, next_a_off, next_ov_a));
+                }
+
+                sigma_prev_w = sigma;
+                old_sigma_down_w = sigma_next;
+                if step + 1 == seq_steps {
+                    last_den_v_w = Some(den_v_w.clone());
+                    if !lock_audio {
+                        last_den_a_w = Some(den_a_w.clone());
+                    }
+                }
+                old_den_v_w = Some(den_v_w);
+                if !lock_audio {
+                    old_den_a_w = Some(den_a_w);
+                }
+
+                println!(
+                    "    [CW seq W{}/{}] step {}/{} (sigma {:.4} -> {:.4}) in {:.3}s",
+                    wi + 1,
+                    windows.len(),
+                    step + 1,
+                    total_steps,
+                    sigma,
+                    sigma_next,
+                    t_s.elapsed().as_secs_f64()
+                );
+            }
+
+            // Commit Window wi's state at sigmas[seq_steps] into global (vx, ax)
+            if wi == 0 {
+                context_window::copy_video_latent_range(&mut vx, prep.latent_t, w.v_start, &vx_w, w.v_len, 0, w.v_len, hw);
+                if !lock_audio {
+                    context_window::copy_audio_latent_range(&mut ax, prep.audio_t, w.a_start, &ax_w, w.a_len, 0, w.a_len);
+                }
+            } else {
+                let ramp_v = w.ov_v_from_prev.saturating_sub(w.carry_v_from_prev);
+                context_window::blend_video_latent_ramp(
+                    &mut vx,
+                    prep.latent_t,
+                    w.v_start + w.carry_v_from_prev,
+                    &vx_w,
+                    w.v_len,
+                    w.carry_v_from_prev,
+                    ramp_v,
+                    hw,
+                );
+                let fresh_v = w.v_len.saturating_sub(w.ov_v_from_prev);
+                context_window::copy_video_latent_range(
+                    &mut vx,
+                    prep.latent_t,
+                    w.v_start + w.ov_v_from_prev,
+                    &vx_w,
+                    w.v_len,
+                    w.ov_v_from_prev,
+                    fresh_v,
+                    hw,
+                );
+                if !lock_audio {
+                    let fresh_a = w.a_len.saturating_sub(w.ov_a_from_prev);
+                    context_window::copy_audio_latent_range(
+                        &mut ax,
+                        prep.audio_t,
+                        w.a_start + w.ov_a_from_prev,
+                        &ax_w,
+                        w.a_len,
+                        w.ov_a_from_prev,
+                        fresh_a,
+                    );
+                }
+            }
+
+            prev_v_traj = next_v_traj;
+            prev_a_traj = next_a_traj;
+            prev_clean_carry = if next_carry_v > 0 {
+                if let Some(ref dv) = last_den_v_w {
+                    let cv = context_window::slice_video_latent(dv, w.v_len, hw, next_v_off, next_carry_v);
+                    let ca = if !lock_audio && next_ov_a > 0 {
+                        let ca_len = carry_a_target.min(next_ov_a);
+                        last_den_a_w.as_ref().map(|da| {
+                            (
+                                context_window::slice_audio_latent(da, w.a_len, next_a_off, ca_len),
+                                ca_len,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    Some((cv, next_carry_v, ca))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        }
+    }
+
+    // PHASE 2: Joint MultiDiffusion pyramid-weighted fusion steps (seq_steps..total_steps)
+    let mut old_den_v: Option<Vec<f32>> = None;
+    let mut old_den_a: Option<Vec<f32>> = None;
+    let mut old_sigma_down = sigmas[seq_steps];
+    let mut sigma_prev = sigmas[seq_steps];
+
+    for step in seq_steps..total_steps {
+        let sigma = sigmas[step];
+        let sigma_next = sigmas[step + 1];
+        let t_s = Instant::now();
+
+        let mut den_v_acc = vec![0.0f32; n_v];
+        let mut w_v_acc = vec![0.0f32; prep.latent_t];
+        let mut den_a_acc = vec![0.0f32; n_a];
+        let mut w_a_acc = vec![0.0f32; prep.audio_t];
+
+        for wi in 0..windows.len() {
+            let w = &windows[wi];
+            let wc = &win_conds[wi];
+            let vx_w = context_window::slice_video_latent(&vx, prep.latent_t, hw, w.v_start, w.v_len);
+            let ax_w = context_window::slice_audio_latent(&ax, prep.audio_t, w.a_start, w.a_len);
+            let (den_v_w, den_a_w) = run_window_denoised(wi, step, sigma, &vx_w, &ax_w, None)?;
+            context_window::accumulate_video_weighted(
+                &mut den_v_acc,
+                &mut w_v_acc,
+                prep.latent_t,
+                hw,
+                w.v_start,
+                &den_v_w,
+                w.v_len,
+                &wc.v_weights,
+            );
+            if !lock_audio {
+                context_window::accumulate_audio_weighted(
+                    &mut den_a_acc,
+                    &mut w_a_acc,
+                    prep.audio_t,
+                    w.a_start,
+                    &den_a_w,
+                    w.a_len,
+                    &wc.a_weights,
+                );
+            }
+        }
+        context_window::normalize_video_accum(&mut den_v_acc, &w_v_acc, prep.latent_t, hw);
+        if !lock_audio {
+            context_window::normalize_audio_accum(&mut den_a_acc, &w_a_acc, prep.audio_t);
+        }
+
+        if req.sampler == "euler" {
+            sampler::euler_step(&mut vx, &den_v_acc, sigma, sigma_next);
+            if !lock_audio {
+                sampler::euler_step(&mut ax, &den_a_acc, sigma, sigma_next);
+            }
+        } else {
+            sampler::res_multistep_step(
+                &mut vx,
+                &den_v_acc,
+                old_den_v.as_deref(),
+                sigma,
+                sigma_next,
+                sigma_prev,
+                old_sigma_down,
+            );
+            if !lock_audio {
+                sampler::res_multistep_step(
+                    &mut ax,
+                    &den_a_acc,
+                    old_den_a.as_deref(),
+                    sigma,
+                    sigma_next,
+                    sigma_prev,
+                    old_sigma_down,
+                );
+            }
+        }
+
+        sigma_prev = sigma;
+        old_sigma_down = sigma_next;
+        old_den_v = Some(den_v_acc);
+        if !lock_audio {
+            old_den_a = Some(den_a_acc);
+        }
+
+        println!(
+            "    [CW joint {} wins] step {}/{} (sigma {:.4} -> {:.4}) in {:.3}s",
+            windows.len(),
+            step + 1,
+            total_steps,
+            sigma,
+            sigma_next,
+            t_s.elapsed().as_secs_f64()
+        );
+    }
+
+    println!(
+        "  [{}] Context Windows DiT sampling finished in {:.3}s",
+        req.id,
+        t_samp.elapsed().as_secs_f64()
+    );
+
+    let audio_scale = (req.shift_video / req.shift_audio) as f32;
+    if !lock_audio && (audio_scale - 1.0).abs() > 1e-6 {
+        let inv = 1.0 / audio_scale;
+        for a in &mut ax {
+            *a *= inv;
+        }
+    }
+
+    if let Some(ref dump_dir) = req.dump_latent_dir {
+        let d = Path::new(dump_dir);
+        write_f32_bin(&d.join(format!("{}_video_latent.bin", req.id)), &vx)?;
+        write_f32_bin(&d.join(format!("{}_audio_latent.bin", req.id)), &ax)?;
+    }
+
+    Ok(Some(SampledCut {
+        req: req.clone(),
+        frame_count: prep.frame_count,
+        latent_t: prep.latent_t,
+        lat_h: prep.lat_h,
+        lat_w: prep.lat_w,
+        audio_t: prep.audio_t,
+        video_latent: vx,
+        audio_latent: ax,
+    }))
+}
+
 /// Phase 2: Run DiT sampling for a prepared cut using resident MiniMax H3 DiT!
 fn sample_cut(
     ctx: &GpuContext,
@@ -1163,6 +2169,11 @@ fn sample_cut(
     prep: &PreparedCut,
 ) -> Result<SampledCut, String> {
     let req = &prep.req;
+    if req.context_windows {
+        if let Some(sampled) = sample_cut_context_windows(ctx, dit, prep)? {
+            return Ok(sampled);
+        }
+    }
     let stream = ctx.compute_stream();
 
     // Upload Qwen hidden states and run condition_proj + token_refiner ONCE
@@ -1847,47 +2858,51 @@ pub fn run_cuts_with_cache(
     let mut cache_hits = 0usize;
 
     for (idx, cut) in cuts.iter().enumerate() {
-        if let Some(ref cache_dir) = cut.cond_cache_dir {
-            let key = cond_cache::prepared_cut_cache_key(models, cut)?;
-            if let Some(payload) = cond_cache::load_prepared_cut_cache(cache_dir, &key) {
-                let (cond_video_rows, cond_audio_rows) = build_cond_rows(
-                    &payload.keyframes,
-                    &payload.refs,
-                    cut.visual_cond_noise_aug,
-                    cut.audio_cond_noise_aug,
-                    cut.seed,
-                );
-                println!(
-                    "  [{}] Phase 1 CACHE HIT (cond_{}...) -> skipping Media Enc & Qwen3-VL!",
-                    cut.id,
-                    &key[..12]
-                );
-                prepared_slots[idx] = Some(PreparedCut {
-                    req: cut.clone(),
-                    frame_count: payload.frame_count,
-                    latent_t: payload.latent_t,
-                    lat_h: payload.lat_h,
-                    lat_w: payload.lat_w,
-                    audio_t: payload.audio_t,
-                    qwen_pos_bf16: payload.qwen_pos_bf16,
-                    text_len_pos: payload.text_len_pos,
-                    tags_pos: payload.tags_pos,
-                    qwen_neg_bf16: payload.qwen_neg_bf16,
-                    text_len_neg: payload.text_len_neg,
-                    tags_neg: payload.tags_neg,
-                    keyframes: payload.keyframes,
-                    refs: payload.refs,
-                    cond_video_rows,
-                    cond_audio_rows,
-                    locked_audio_latent: payload.locked_audio_latent,
-                });
-                cache_hits += 1;
+        let use_disk_cache = !cut.context_windows && cut.guide_video.is_none();
+        if use_disk_cache {
+            if let Some(ref cache_dir) = cut.cond_cache_dir {
+                let key = cond_cache::prepared_cut_cache_key(models, cut)?;
+                if let Some(payload) = cond_cache::load_prepared_cut_cache(cache_dir, &key) {
+                    let (cond_video_rows, cond_audio_rows) = build_cond_rows(
+                        &payload.keyframes,
+                        &payload.refs,
+                        cut.visual_cond_noise_aug,
+                        cut.audio_cond_noise_aug,
+                        cut.seed,
+                    );
+                    println!(
+                        "  [{}] Phase 1 CACHE HIT (cond_{}...) -> skipping Media Enc & Qwen3-VL!",
+                        cut.id,
+                        &key[..12]
+                    );
+                    prepared_slots[idx] = Some(PreparedCut {
+                        req: cut.clone(),
+                        frame_count: payload.frame_count,
+                        latent_t: payload.latent_t,
+                        lat_h: payload.lat_h,
+                        lat_w: payload.lat_w,
+                        audio_t: payload.audio_t,
+                        qwen_pos_bf16: payload.qwen_pos_bf16,
+                        text_len_pos: payload.text_len_pos,
+                        tags_pos: payload.tags_pos,
+                        window_qwen_pos: Vec::new(),
+                        qwen_neg_bf16: payload.qwen_neg_bf16,
+                        text_len_neg: payload.text_len_neg,
+                        tags_neg: payload.tags_neg,
+                        keyframes: payload.keyframes,
+                        refs: payload.refs,
+                        cond_video_rows,
+                        cond_audio_rows,
+                        locked_audio_latent: payload.locked_audio_latent,
+                    });
+                    cache_hits += 1;
+                    continue;
+                }
+                miss_entries.push((idx, cut, Some((cache_dir.clone(), key))));
                 continue;
             }
-            miss_entries.push((idx, cut, Some((cache_dir.clone(), key))));
-        } else {
-            miss_entries.push((idx, cut, None));
         }
+        miss_entries.push((idx, cut, None));
     }
 
     let mut dit_preload = if !miss_entries.is_empty() {
@@ -1910,6 +2925,7 @@ pub fn run_cuts_with_cache(
                 || c.first_key.is_some()
                 || c.last_key.is_some()
                 || !c.guide_keys.is_empty()
+                || c.guide_video.is_some()
         });
         let need_avae_enc = miss_entries.iter().any(|(_, c, _)| {
             c.dialogue_wav.is_some()
@@ -1917,6 +2933,7 @@ pub fn run_cuts_with_cache(
                 || c.silence
                 || !c.ref_audios.is_empty()
                 || !c.ref_video_audios.is_empty()
+                || c.guide_video.is_some()
         });
 
         // PHASE 1a: Media Encoders (Video VAE Enc + Audio VAE Enc only -> <2 GiB base VRAM!)

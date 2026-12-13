@@ -1,4 +1,5 @@
 mod cond_cache;
+mod context_window;
 mod cuda_mem;
 mod dit;
 mod ffi;
@@ -829,6 +830,15 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --first-key <path>                Start keyframe anchored at frame 0 (separate from ref-images)
   --last-key <path>                 Optional end keyframe anchored at last frame
   --guide-key <frame_idx:path>      Repeatable arbitrary AddGuide keyframe (negative resolves from end)
+  --guide-video <path>              Continuation anchor video (encodes last N frames + tail audio at frame 0)
+  --guide-video-frames <n>          Number of tail frames for --guide-video (default: 22 = 17*1+5)
+  --context-windows                 Enable optional sliding-window generation for long cuts (>15s / >cw-length)
+  --cw-length <n>                   Context window length in frames, 17k+5 (default: 209)
+  --cw-overlap <n>                  Context window overlap in frames, 17k+5 (default: 39)
+  --cw-carry <n>                    Carried video anchor frames during sequential phase, 17k+5 (default: 22)
+  --cw-seq-steps <n>                Sequential carry steps before joint pyramid fusion (default: auto)
+  --cw-prompt <text>                Repeatable per-window prompt for --context-windows (W0, W1, ...)
+  --cw-prompt-file <path>           Repeatable per-window prompt file for --context-windows
   --dialogue-wav <path>             Dialogue WAV anchored at frame 0 (AddGuide CondAudio)
   --lock-audio-wav <path>           Lock target audio latent to WAV (EP07H3LockAudio: noise_mask=0, t_a=1.0)
   --ref-audio <path>                Repeatable standalone reference audio (up to 3)
@@ -988,6 +998,41 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
                     .parse()
                     .map_err(|_| format!("invalid frame_idx in --guide-key '{}'", v))?;
                 req.guide_keys.push((idx, v[colon + 1..].to_string()));
+            }
+            "--guide-video" => req.guide_video = Some(next(&mut i, flag)?),
+            "--guide-video-frames" => {
+                let s = next(&mut i, flag)?;
+                req.guide_video_frames = s
+                    .parse()
+                    .map_err(|_| format!("invalid --guide-video-frames '{}'", s))?;
+            }
+            "--context-windows" => req.context_windows = true,
+            "--no-context-windows" => req.context_windows = false,
+            "--cw-length" => {
+                let s = next(&mut i, flag)?;
+                req.cw_length = s.parse().map_err(|_| format!("invalid --cw-length '{}'", s))?;
+            }
+            "--cw-overlap" => {
+                let s = next(&mut i, flag)?;
+                req.cw_overlap = s.parse().map_err(|_| format!("invalid --cw-overlap '{}'", s))?;
+            }
+            "--cw-carry" => {
+                let s = next(&mut i, flag)?;
+                req.cw_carry_frames = s.parse().map_err(|_| format!("invalid --cw-carry '{}'", s))?;
+            }
+            "--cw-seq-steps" => {
+                let s = next(&mut i, flag)?;
+                req.cw_seq_steps = Some(
+                    s.parse()
+                        .map_err(|_| format!("invalid --cw-seq-steps '{}'", s))?,
+                );
+            }
+            "--cw-prompt" => req.cw_prompts.push(next(&mut i, flag)?),
+            "--cw-prompt-file" => {
+                let p = next(&mut i, flag)?;
+                let txt = fs::read_to_string(&p)
+                    .map_err(|e| format!("read --cw-prompt-file {}: {}", p, e))?;
+                req.cw_prompts.push(txt);
             }
             "--dialogue-wav" => req.dialogue_wav = Some(next(&mut i, flag)?),
             "--lock-audio-wav" => req.lock_audio_wav = Some(next(&mut i, flag)?),

@@ -1592,7 +1592,11 @@ fn tool_enhance_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
                     } else {
                         sm.get_u64("frames").unwrap_or(124) as usize
                     };
-                    aligned_v = align_h3_frames(rf).min(362);
+                    let max_f = sm
+                        .get("manual_params")
+                        .map(crate::engine::max_frames_for_manual_params)
+                        .unwrap_or(crate::engine::MAX_STANDARD_FRAMES);
+                    aligned_v = align_h3_frames(rf).min(max_f);
                     let raw_assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
                     assets_v = filter_disabled_assets(&raw_assets, sm.get("disabled_materials"));
                     amode_v = sm.get_str("audio_mode").unwrap_or("auto").to_string();
@@ -3187,14 +3191,26 @@ fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
     if let Some(dm) = args.get_str("duration_mode") {
         sm.insert("duration_mode".into(), JsonValue::Str(dm.to_string()));
     }
+    let cw_mode_eff = args
+        .get_str("context_windows")
+        .or_else(|| args.get("manual_params").and_then(|m| m.get_str("context_windows")))
+        .or_else(|| sm.get("manual_params").and_then(|m| m.get_str("context_windows")))
+        .unwrap_or("off");
+    let cw_allowed = cw_mode_eff == "on" || cw_mode_eff == "auto";
+    let max_frames_cfg = if cw_allowed {
+        crate::engine::MAX_CW_FRAMES as u64
+    } else {
+        crate::engine::MAX_STANDARD_FRAMES as u64
+    };
+    let max_sec_cfg = if cw_allowed { 66.0 } else { 20.0 };
     if let Some(f) = args.get_u64("frames") {
-        sm.insert("frames".into(), JsonValue::Number((f.clamp(5, 362)) as f64));
+        sm.insert("frames".into(), JsonValue::Number((f.clamp(5, max_frames_cfg)) as f64));
         if args.get_str("duration_mode").is_none() {
             sm.insert("duration_mode".into(), JsonValue::Str("frames".into()));
         }
     }
     if let Some(sec) = args.get_f64("duration_sec") {
-        sm.insert("duration_sec".into(), JsonValue::Number(sec.clamp(0.2, 20.0)));
+        sm.insert("duration_sec".into(), JsonValue::Number(sec.clamp(0.2, max_sec_cfg)));
         if args.get_str("duration_mode").is_none() {
             sm.insert("duration_mode".into(), JsonValue::Str("seconds".into()));
         }
@@ -3306,7 +3322,15 @@ fn apply_top_level_model_lora_args(sm: &mut BTreeMap<String, JsonValue>, args: &
         || args.get("extra_lora").is_some()
         || args.get("extra_lora_strength").is_some()
         || args.get("extra_lora_mode").is_some()
-        || args.get("extra_loras").is_some();
+        || args.get("extra_loras").is_some()
+        || args.get("context_windows").is_some()
+        || args.get("cw_length").is_some()
+        || args.get("cw_overlap").is_some()
+        || args.get("cw_carry").is_some()
+        || args.get("cw_seq_steps").is_some()
+        || args.get("cw_prompts").is_some()
+        || args.get("guide_video_take_id").is_some()
+        || args.get("guide_video_frames").is_some();
     if !has_any {
         return;
     }
@@ -3373,6 +3397,45 @@ fn apply_top_level_model_lora_args(sm: &mut BTreeMap<String, JsonValue>, args: &
         } else if v.as_array().is_some() {
             cur_mp.insert("extra_loras".into(), v.clone());
         }
+    }
+    if let Some(cw) = args.get_str("context_windows") {
+        let mode = cw.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "off" | "auto" | "on") {
+            cur_mp.insert("context_windows".into(), JsonValue::Str(mode));
+        }
+    }
+    if let Some(n) = args.get_u64("cw_length") {
+        cur_mp.insert("cw_length".into(), JsonValue::Number(n.clamp(22, 362) as f64));
+    }
+    if let Some(n) = args.get_u64("cw_overlap") {
+        cur_mp.insert("cw_overlap".into(), JsonValue::Number(n.clamp(5, 345) as f64));
+    }
+    if let Some(n) = args.get_u64("cw_carry") {
+        cur_mp.insert("cw_carry".into(), JsonValue::Number(n.clamp(5, 345) as f64));
+    }
+    if let Some(v) = args.get("cw_seq_steps") {
+        if v.is_null() {
+            cur_mp.remove("cw_seq_steps");
+        } else if let Some(n) = v.as_u64() {
+            cur_mp.insert("cw_seq_steps".into(), JsonValue::Number(n as f64));
+        }
+    }
+    if let Some(v) = args.get("cw_prompts") {
+        if v.is_null() {
+            cur_mp.remove("cw_prompts");
+        } else if v.as_array().is_some() {
+            cur_mp.insert("cw_prompts".into(), v.clone());
+        }
+    }
+    if let Some(v) = args.get("guide_video_take_id") {
+        if v.is_null() || v.as_str().map(str::trim).unwrap_or("").is_empty() {
+            cur_mp.remove("guide_video_take_id");
+        } else if let Some(s) = v.as_str() {
+            cur_mp.insert("guide_video_take_id".into(), JsonValue::Str(s.trim().to_string()));
+        }
+    }
+    if let Some(n) = args.get_u64("guide_video_frames") {
+        cur_mp.insert("guide_video_frames".into(), JsonValue::Number(n.clamp(5, 107) as f64));
     }
     sm.insert("manual_params".into(), JsonValue::from_obj(cur_mp));
 }
@@ -3457,6 +3520,11 @@ fn compute_cut_aligned_frames(sm: &BTreeMap<String, JsonValue>) -> usize {
         .and_then(JsonValue::as_u64)
         .unwrap_or(24)
         .clamp(8, 60) as usize;
+    let max_frames = sm
+        .get("manual_params")
+        .map(crate::engine::max_frames_for_manual_params)
+        .unwrap_or(crate::engine::MAX_STANDARD_FRAMES);
+    let max_sec = if max_frames > crate::engine::MAX_STANDARD_FRAMES { 66.0 } else { 20.0 };
     let dmode = sm
         .get("duration_mode")
         .and_then(JsonValue::as_str)
@@ -3466,15 +3534,15 @@ fn compute_cut_aligned_frames(sm: &BTreeMap<String, JsonValue>) -> usize {
             .get("duration_sec")
             .and_then(JsonValue::as_f64)
             .unwrap_or(5.0)
-            .clamp(0.2, 20.0);
+            .clamp(0.2, max_sec);
         (sec * fps as f64).round().max(5.0) as usize
     } else {
         sm.get("frames")
             .and_then(JsonValue::as_u64)
             .unwrap_or(124)
-            .clamp(5, 362) as usize
+            .clamp(5, max_frames as u64) as usize
     };
-    align_h3_frames(raw).min(362)
+    align_h3_frames(raw).min(max_frames)
 }
 
 fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
@@ -5763,8 +5831,8 @@ pub fn tools_manifest() -> JsonValue {
                 ("width", prop("integer", "Video width in pixels (multiple of 32, 256..1920).")),
                 ("height", prop("integer", "Video height in pixels (multiple of 32, 256..1920).")),
                 ("duration_mode", prop_enum(&["frames", "seconds"], "Specify duration by frames or seconds.")),
-                ("frames", prop("integer", "Frame count (5..362; aligned automatically to H3 grid).")),
-                ("duration_sec", prop("number", "Duration in seconds (0.2..20.0).")),
+                ("frames", prop("integer", "Frame count (5..362 standard, or up to 1569 when context_windows is 'on'/'auto'; aligned to H3 17k+5 grid).")),
+                ("duration_sec", prop("number", "Duration in seconds (0.2..20.0 standard, or up to 66.0 when context_windows is 'on'/'auto').")),
                 ("fps", prop("integer", "Frames per second (8..60).")),
                 ("seed", prop("integer", "Random seed.")),
                 ("cfg", prop("number", "CFG scale (1.0 for Turbo; >1.0 enables negative prompt).")),
@@ -5802,6 +5870,14 @@ pub fn tools_manifest() -> JsonValue {
                     JsonValue::from_obj(m)
                 }),
                 ("seed_manual_from_auto", prop("boolean", "Initialize manual_params from the current auto profile before applying manual_params overrides.")),
+                ("context_windows", prop_enum(&["off", "auto", "on"], "Optional sliding-window long-clip generation ('off' default, 'auto' when > cw_length, 'on' force).")),
+                ("cw_length", prop("integer", "Context window length in frames, 17k+5 (default 209).")),
+                ("cw_overlap", prop("integer", "Context window overlap in frames, 17k+5 (default 39).")),
+                ("cw_carry", prop("integer", "Sequential carry anchor frames, 17k+5 (default 22).")),
+                ("cw_seq_steps", prop("integer", "Sequential carry steps before joint pyramid fusion (null = auto).")),
+                ("cw_prompts", prop_str_array("Optional per-window prompts [W0, W1, ...] for context_windows.")),
+                ("guide_video_take_id", prop("string", "Optional completed take ID whose tail frames + audio serve as frame-0 continuation anchor (null to clear).")),
+                ("guide_video_frames", prop("integer", "Tail frame count for guide_video_take_id (default 22 = 17*1+5).")),
                 ("manual_params", manual_params_schema),
             ],
             &[],
@@ -6513,6 +6589,48 @@ mod tests {
         let f_ok = json::parse_json(r#"{"fields":["number"]}"#).unwrap();
         assert_eq!(parse_requested_fields(&f_ok).unwrap(), Some(vec!["number".to_string()]));
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn context_windows_plan_optional_off_vs_on() {
+        let mut cfg = crate::config::AppConfig::load();
+        cfg.models_dir = Some(PathBuf::from("C:\\fake_models"));
+        let inv = ModelInventory {
+            models_dir: Some("C:\\fake_models".into()),
+            has_ref2va_int8: true,
+            has_ref2va_w6a8: false,
+            has_fl2va_int8: true,
+            has_fl2va_w6a8: false,
+            diffusion_files: vec![],
+            lora_files: vec![],
+            ref2v_turbo_4step: Some("C:\\fake_models\\loras\\ref2v_turbo_4step.safetensors".into()),
+            ref2v_turbo_8step: Some("C:\\fake_models\\loras\\ref2v_turbo_8step.safetensors".into()),
+            fl2v_turbo_4step: None,
+            fl2v_turbo_8step: None,
+        };
+        let tmp_dir = std::env::temp_dir().join(format!("h3_cw_plan_test_{}", now_unix_secs()));
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let proj = store.create_project("CwPlanTest", 1280, 704, 24).unwrap();
+
+        // Default OFF -> no --context-windows flag, capped at 362
+        let body_off = json::parse_json(r#"{"frames": 549}"#).unwrap();
+        let take_off = build_take_from_body(&body_off, &proj.cuts[0]);
+        assert_eq!(take_off.aligned_frames, 362);
+        let plan_off = resolve_generation_plan(
+            &cfg, &inv, &proj, &store, &take_off, Path::new("p.txt"), Path::new("out"), Path::new("c"), false,
+        ).unwrap();
+        assert!(!plan_off.args.iter().any(|a| a == "--context-windows"));
+
+        // Optional ON -> 549 frames (3 even windows: 170*2 + 209) emits --context-windows + params
+        let body_on = json::parse_json(r#"{"frames": 549, "priority": "max_quality", "manual_params": {"context_windows": "on", "cw_length": 209, "cw_overlap": 39, "cw_carry": 22}}"#).unwrap();
+        let take_on = build_take_from_body(&body_on, &proj.cuts[0]);
+        assert_eq!(take_on.aligned_frames, 549);
+        let plan_on = resolve_generation_plan(
+            &cfg, &inv, &proj, &store, &take_on, Path::new("p.txt"), Path::new("out"), Path::new("c"), false,
+        ).unwrap();
+        assert!(plan_on.args.iter().any(|a| a == "--context-windows"));
+        assert!(plan_on.summary.contains("CW 3窓"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
