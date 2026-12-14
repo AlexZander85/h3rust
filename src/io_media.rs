@@ -138,6 +138,189 @@ pub fn load_image_rgb_f32<P: AsRef<Path>>(
     Ok((f32_buf, w, h))
 }
 
+/// Resize an in-memory RGB f32 `[src_h, src_w, 3]` image in `[0, 1]` to `(dst_w, dst_h)` using
+/// FFmpeg Lanczos (100% parity with `load_image_rgb_f32`), returning `[dst_h, dst_w, 3]` in `[0, 1]`.
+pub fn resize_rgb_f32_lanczos(
+    rgb_hwc: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    cover_crop: bool,
+) -> Result<Vec<f32>, String> {
+    let expected_in = src_w * src_h * 3;
+    if rgb_hwc.len() != expected_in {
+        return Err(format!(
+            "resize_rgb_f32_lanczos input len {} != {}x{}x3 ({})",
+            rgb_hwc.len(),
+            src_w,
+            src_h,
+            expected_in
+        ));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(rgb_hwc.to_vec());
+    }
+    let mut raw_in = Vec::with_capacity(expected_in);
+    for &v in rgb_hwc {
+        raw_in.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let vf = if cover_crop {
+        format!(
+            "scale={}:{}:force_original_aspect_ratio=increase:flags=lanczos,crop={}:{}",
+            dst_w, dst_h, dst_w, dst_h
+        )
+    } else {
+        format!("scale={}:{}:flags=lanczos", dst_w, dst_h)
+    };
+    let size_arg = format!("{}x{}", src_w, src_h);
+    let args = [
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &size_arg,
+        "-i",
+        "-",
+        "-vf",
+        &vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-frames:v",
+        "1",
+        "-",
+    ];
+    let mut child = Command::new(resolve_tool_bin("ffmpeg"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ffmpeg resize: {}", e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg resize missing stdin".to_string())?;
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(&raw_in)?;
+        stdin.flush()?;
+        Ok(())
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait ffmpeg resize: {}", e))?;
+    let write_res = writer
+        .join()
+        .map_err(|_| "ffmpeg resize stdin writer panicked".to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg Lanczos resize failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    write_res.map_err(|e| format!("write ffmpeg resize stdin: {}", e))?;
+    let expected_out = dst_w * dst_h * 3;
+    if out.stdout.len() != expected_out {
+        return Err(format!(
+            "ffmpeg resize produced {} bytes, expected {} ({}x{}x3)",
+            out.stdout.len(),
+            expected_out,
+            dst_w,
+            dst_h
+        ));
+    }
+    let mut f32_buf = Vec::with_capacity(expected_out);
+    for &b in &out.stdout {
+        f32_buf.push(b as f32 / 255.0);
+    }
+    Ok(f32_buf)
+}
+
+/// Write an in-memory RGB f32 `[height, width, 3]` image in `[0, 1]` to a lossless PNG file via FFmpeg.
+pub fn write_png_from_rgb_f32<P: AsRef<Path>>(
+    path: P,
+    rgb_hwc: &[f32],
+    width: usize,
+    height: usize,
+) -> Result<(), String> {
+    let expected = width * height * 3;
+    if rgb_hwc.len() != expected {
+        return Err(format!(
+            "write_png_from_rgb_f32 input len {} != {}x{}x3 ({})",
+            rgb_hwc.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+    if let Some(parent) = path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create png dir {:?}: {}", parent, e))?;
+        }
+    }
+    let mut raw_in = Vec::with_capacity(expected);
+    for &v in rgb_hwc {
+        raw_in.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let p_str = path.as_ref().to_string_lossy().to_string();
+    let size_arg = format!("{}x{}", width, height);
+    let args = [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &size_arg,
+        "-i",
+        "-",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        &p_str,
+    ];
+    let mut child = Command::new(resolve_tool_bin("ffmpeg"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ffmpeg png encode: {}", e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg png encode missing stdin".to_string())?;
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(&raw_in)?;
+        stdin.flush()?;
+        Ok(())
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait ffmpeg png encode: {}", e))?;
+    let write_res = writer
+        .join()
+        .map_err(|_| "ffmpeg png stdin writer panicked".to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg png encode failed for {}: {}",
+            p_str,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    write_res.map_err(|e| format!("write ffmpeg png stdin: {}", e))?;
+    Ok(())
+}
+
 pub fn probe_image_size(path: &str) -> Result<(usize, usize), String> {
     let out = Command::new(resolve_tool_bin("ffprobe"))
         .args([
