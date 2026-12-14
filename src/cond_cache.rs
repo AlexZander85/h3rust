@@ -8,6 +8,8 @@
 //! 2. Per-asset Video VAE latent cache (`media_<sha256>.h3ml`):
 //!    Shared across cuts and prompt edits so character/room ref_images, keyframes, and
 //!    long previz ref_videos are encoded by Video VAE only once!
+//! 3. Deterministic silence Audio VAE latent cache (`silence_<sha256>.h3sa`):
+//!    Shared across runs and prompts so `--silence` cuts skip Audio VAE encoder load on cache hit!
 
 use crate::dit::{KeyframeCond, RefBlock};
 use crate::pipeline::{CutRequest, ModelPaths};
@@ -18,6 +20,7 @@ use std::time::UNIX_EPOCH;
 
 const H3PC_MAGIC: &[u8; 8] = b"H3PC0001";
 const H3ML_MAGIC: &[u8; 8] = b"H3ML0001";
+const SILENCE_MAGIC: &[u8; 8] = b"H3SA_V1\0";
 
 // ============================================================================
 // Pure-Rust FIPS 180-4 SHA-256 (zero external crates)
@@ -302,6 +305,15 @@ pub fn media_latent_cache_key(
     h.update_u64(extra as u64);
     hash_file_fingerprint(&mut h, media_path)?;
     Ok(h.finalize_hex())
+}
+
+/// Compute SHA-256 key for the deterministic Audio VAE encoded silence latent `[32, 2, audio_t]`.
+pub fn silence_latent_cache_key(audio_vae_path: &str, audio_t: usize) -> String {
+    let mut h = Sha256::new();
+    h.update_str("H3SA_V1");
+    hash_model_stat(&mut h, audio_vae_path);
+    h.update_u64(audio_t as u64);
+    h.finalize_hex()
 }
 
 // ============================================================================
@@ -660,6 +672,59 @@ pub fn load_media_latent_cache(cache_dir: &str, key: &str) -> Option<(Vec<f32>, 
     Some((latent, zt, zh, zw))
 }
 
+fn silence_latent_cache_path(cache_dir: &str, key: &str) -> PathBuf {
+    let prefix = &key[..key.len().min(24)];
+    Path::new(cache_dir).join(format!("silence_{}.h3sa", prefix))
+}
+
+/// Save deterministic Audio VAE encoded silence latent `[32, 2, audio_t]` to disk cache.
+pub fn save_silence_latent_cache(
+    cache_dir: &str,
+    key: &str,
+    audio_t: usize,
+    latent: &[f32],
+) -> Result<PathBuf, String> {
+    let dst = silence_latent_cache_path(cache_dir, key);
+    atomic_write_file(&dst, |w| {
+        w.write_all(SILENCE_MAGIC)?;
+        write_u64(w, audio_t as u64)?;
+        write_f32_vec(w, latent)?;
+        Ok(())
+    })?;
+    Ok(dst)
+}
+
+/// Load deterministic Audio VAE encoded silence latent `[32, 2, audio_t]` from disk cache.
+pub fn load_silence_latent_cache(
+    cache_dir: &str,
+    key: &str,
+    expected_audio_t: usize,
+) -> Option<Vec<f32>> {
+    let expected_len = expected_audio_t.checked_mul(32 * 2)?;
+    let path = silence_latent_cache_path(cache_dir, key);
+    let f = File::open(&path).ok()?;
+    let mut r = std::io::BufReader::with_capacity(1 << 16, f);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != SILENCE_MAGIC {
+        return None;
+    }
+    let cached_audio_t = read_u64(&mut r).ok()? as usize;
+    if cached_audio_t != expected_audio_t {
+        return None;
+    }
+    let n = read_u64(&mut r).ok()? as usize;
+    if n != expected_len {
+        return None;
+    }
+    let mut v = vec![0.0f32; n];
+    if n > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+        r.read_exact(bytes).ok()?;
+    }
+    Some(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,5 +737,48 @@ mod tests {
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn silence_latent_cache_roundtrip_and_validation() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "h3rust_silence_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        let dir_str = test_dir.to_string_lossy().to_string();
+
+        let audio_t = 10usize;
+        let key1 = silence_latent_cache_key("minimax_h3_audio_vae_fp32.safetensors", audio_t);
+        let key2 = silence_latent_cache_key("minimax_h3_audio_vae_fp32.safetensors", audio_t + 2);
+        assert_ne!(key1, key2);
+
+        let expected: Vec<f32> = (0..(32 * 2 * audio_t))
+            .map(|i| (i as f32) * 0.0125 - 1.5)
+            .collect();
+        let saved = save_silence_latent_cache(&dir_str, &key1, audio_t, &expected).unwrap();
+        assert!(saved.is_file());
+        assert_eq!(saved.extension().and_then(|s| s.to_str()), Some("h3sa"));
+
+        // Exact round-trip match
+        let loaded = load_silence_latent_cache(&dir_str, &key1, audio_t).unwrap();
+        assert_eq!(loaded, expected);
+
+        // Reject mismatched expected_audio_t
+        assert!(load_silence_latent_cache(&dir_str, &key1, audio_t + 1).is_none());
+
+        // Reject corrupted magic bytes
+        let mut raw = fs::read(&saved).unwrap();
+        raw[0] ^= 0xFF;
+        fs::write(&saved, &raw).unwrap();
+        assert!(load_silence_latent_cache(&dir_str, &key1, audio_t).is_none());
+
+        // Reject truncated file
+        let saved2 = save_silence_latent_cache(&dir_str, &key1, audio_t, &expected).unwrap();
+        let raw2 = fs::read(&saved2).unwrap();
+        fs::write(&saved2, &raw2[..raw2.len() - 8]).unwrap();
+        assert!(load_silence_latent_cache(&dir_str, &key1, audio_t).is_none());
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

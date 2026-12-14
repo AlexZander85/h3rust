@@ -345,6 +345,8 @@ pub struct CutRequest {
     pub cond_cache_dir: Option<String>,
     pub out_prefix: String,
     pub export_preview: bool,
+    /// Skip Phase 3 Audio VAE decode, .wav export, and FFmpeg AAC audio muxing (video-only MP4 output).
+    pub video_only: bool,
     // Verification / debugging hooks:
     pub init_noise_v_path: Option<String>,
     pub init_noise_a_path: Option<String>,
@@ -447,6 +449,7 @@ impl Default for CutRequest {
                 .filter(|s| !s.trim().is_empty()),
             out_prefix: "output/h3_cut".to_string(),
             export_preview: true,
+            video_only: false,
             init_noise_v_path: None,
             init_noise_a_path: None,
             dump_latent_dir: None,
@@ -763,6 +766,7 @@ fn prepare_cut_media(
     vvae: Option<&VideoVae>,
     avae: Option<&AudioVae>,
     video_vae_path: &str,
+    audio_vae_path: &str,
     cache: &mut ConditionCache,
     req: &CutRequest,
 ) -> Result<MediaPreparedCut, String> {
@@ -1141,13 +1145,19 @@ fn prepare_cut_media(
         }
         start_kf_audio = Some((az, at));
     } else if req.silence {
-        let av = avae.ok_or("Audio VAE required for --silence")?;
         let az = if let Some(hit) = cache.silence_audio.get(&audio_t) {
             hit.clone()
         } else {
+            let av = avae.ok_or("Audio VAE required for --silence")?;
             let (l, r) = make_silence_stereo_32khz(audio_t * 800);
             let (z, at) = av.encode_audio(ctx, &l, &r);
             assert_eq!(at, audio_t);
+            if let Some(ref dir) = req.cond_cache_dir {
+                let skey = cond_cache::silence_latent_cache_key(audio_vae_path, audio_t);
+                if let Err(e) = cond_cache::save_silence_latent_cache(dir, &skey, audio_t, &z) {
+                    eprintln!("  [{}] Warning: failed to save silence cache: {}", req.id, e);
+                }
+            }
             cache.silence_audio.insert(audio_t, z.clone());
             z
         };
@@ -1241,6 +1251,12 @@ fn prepare_cut_media(
                 let (sl, sr) = make_silence_stereo_32khz(audio_t * 800);
                 let (sz, sat) = av.encode_audio(ctx, &sl, &sr);
                 assert_eq!(sat, audio_t);
+                if let Some(ref dir) = req.cond_cache_dir {
+                    let skey = cond_cache::silence_latent_cache_key(audio_vae_path, audio_t);
+                    if let Err(e) = cond_cache::save_silence_latent_cache(dir, &skey, audio_t, &sz) {
+                        eprintln!("  [{}] Warning: failed to save silence cache: {}", req.id, e);
+                    }
+                }
                 cache.silence_audio.insert(audio_t, sz.clone());
                 sz
             }
@@ -2584,7 +2600,7 @@ fn sample_cut(
 fn decode_and_export_cut(
     ctx: &GpuContext,
     vvae: &VideoVae,
-    avae: &AudioVae,
+    avae: Option<&AudioVae>,
     samp: &SampledCut,
 ) -> Result<(), String> {
     let req = &samp.req;
@@ -2598,18 +2614,25 @@ fn decode_and_export_cut(
         }
     }
 
-    // 1. Decode Audio VAE -> 32 kHz stereo WAV
-    let t_a = Instant::now();
-    let (left, right) = avae.decode_audio(ctx, &samp.audio_latent, samp.audio_t);
-    let wav_path = PathBuf::from(format!("{}.wav", req.out_prefix));
-    write_wav_stereo_16bit(&wav_path, &left, &right, 32000)?;
-    println!(
-        "  [{}] Audio VAE decoded ({} samples @ 32kHz) -> {:?} in {:.3}s",
-        req.id,
-        left.len(),
-        wav_path,
-        t_a.elapsed().as_secs_f64()
-    );
+    // 1. Decode Audio VAE -> 32 kHz stereo WAV (skipped when --video-only)
+    let (wav_path_opt, decoded_audio_opt) = if req.video_only {
+        println!("  [{}] Audio VAE decode skipped (--video-only)", req.id);
+        (None, None)
+    } else {
+        let av = avae.ok_or("Audio VAE decoder missing for non-video-only cut")?;
+        let t_a = Instant::now();
+        let (left, right) = av.decode_audio(ctx, &samp.audio_latent, samp.audio_t);
+        let wav_path = PathBuf::from(format!("{}.wav", req.out_prefix));
+        write_wav_stereo_16bit(&wav_path, &left, &right, 32000)?;
+        println!(
+            "  [{}] Audio VAE decoded ({} samples @ 32kHz) -> {:?} in {:.3}s",
+            req.id,
+            left.len(),
+            wav_path,
+            t_a.elapsed().as_secs_f64()
+        );
+        (Some(wav_path), Some((left, right)))
+    };
 
     // 2. Decode Video VAE -> RGB [T, 3, H, W] f32 in [0, 1] (frame-major!)
     let t_v = Instant::now();
@@ -2634,10 +2657,12 @@ fn decode_and_export_cut(
     if let Some(ref dump_dir) = req.dump_latent_dir {
         let d = Path::new(dump_dir);
         write_f32_bin(&d.join(format!("{}_video_rgb.bin", req.id)), &vid_tchw)?;
-        let mut stereo = Vec::with_capacity(left.len() * 2);
-        stereo.extend_from_slice(&left);
-        stereo.extend_from_slice(&right);
-        write_f32_bin(&d.join(format!("{}_audio_wav.bin", req.id)), &stereo)?;
+        if let Some((ref left, ref right)) = decoded_audio_opt {
+            let mut stereo = Vec::with_capacity(left.len() * 2);
+            stereo.extend_from_slice(left);
+            stereo.extend_from_slice(right);
+            write_f32_bin(&d.join(format!("{}_audio_wav.bin", req.id)), &stereo)?;
+        }
     }
 
     // 3. GPU BT.709 Dual Conversion (10-bit 4:4:4 + 8-bit 4:2:0) -> Simultaneous Dual FFmpeg Pipe!
@@ -2651,7 +2676,7 @@ fn decode_and_export_cut(
         } else {
             None
         },
-        Some(wav_path.as_path()),
+        wav_path_opt.as_deref(),
         out_w,
         out_h,
         req.fps as u32,
@@ -2703,9 +2728,15 @@ fn decode_and_export_cut(
     }
     pipe.finish()?;
     println!(
-        "  [{}] Exported BT.709 Master ({:?}) + Preview in {:.3}s",
+        "  [{}] Exported BT.709 Master ({:?}){} in {:.3}s",
         req.id,
         master_path,
+        match (req.export_preview, req.video_only) {
+            (true, true) => " + Preview (video-only)",
+            (true, false) => " + Preview",
+            (false, true) => " (video-only)",
+            (false, false) => "",
+        },
         t_enc.elapsed().as_secs_f64()
     );
     Ok(())
@@ -2918,6 +2949,26 @@ pub fn run_cuts_with_cache(
             }
         }
 
+        let mut cache = ConditionCache::default();
+        // Pre-load disk-cached silence latents so --silence cuts don't load Audio VAE on cache hit!
+        for (_, c, _) in &miss_entries {
+            if c.silence || c.lock_audio_wav.is_some() {
+                if let Some(ref dir) = c.cond_cache_dir {
+                    let (_, _, audio_t) = temporal_shape(c.frames, c.fps);
+                    if !cache.silence_audio.contains_key(&audio_t) {
+                        let skey = cond_cache::silence_latent_cache_key(&models.audio_vae_path, audio_t);
+                        if let Some(z) = cond_cache::load_silence_latent_cache(dir, &skey, audio_t) {
+                            println!(
+                                "[Phase 1a] Loaded disk-cached silence latent (audio_t={}) -> skipped Audio VAE encode",
+                                audio_t
+                            );
+                            cache.silence_audio.insert(audio_t, z);
+                        }
+                    }
+                }
+            }
+        }
+
         // Check whether any cache-miss cut needs Video VAE Encoder or Audio VAE Encoder
         let need_vvae_enc = miss_entries.iter().any(|(_, c, _)| {
             !c.ref_images.is_empty()
@@ -2928,9 +2979,11 @@ pub fn run_cuts_with_cache(
                 || c.guide_video.is_some()
         });
         let need_avae_enc = miss_entries.iter().any(|(_, c, _)| {
+            let (_, _, audio_t) = temporal_shape(c.frames, c.fps);
+            let silence_needs_enc = c.silence && !cache.silence_audio.contains_key(&audio_t);
             c.dialogue_wav.is_some()
                 || c.lock_audio_wav.is_some()
-                || c.silence
+                || silence_needs_enc
                 || !c.ref_audios.is_empty()
                 || !c.ref_video_audios.is_empty()
                 || c.guide_video.is_some()
@@ -2954,7 +3007,6 @@ pub fn run_cuts_with_cache(
             None
         };
 
-        let mut cache = ConditionCache::default();
         let mut media_preps: Vec<(usize, MediaPreparedCut, Option<(String, String)>)> =
             Vec::with_capacity(miss_entries.len());
         for (idx, cut, cache_info) in miss_entries {
@@ -2964,6 +3016,7 @@ pub fn run_cuts_with_cache(
                 vvae_enc.as_ref(),
                 avae_enc.as_ref(),
                 &models.video_vae_path,
+                &models.audio_vae_path,
                 &mut cache,
                 cut,
             )?;
@@ -3194,12 +3247,15 @@ pub fn run_cuts_with_cache(
     let any_decode = sampled.iter().any(|s| !s.req.skip_decode);
     if any_decode {
         let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
+        let any_audio_decode = sampled.iter().any(|s| !s.req.skip_decode && !s.req.video_only);
         if keep_resident {
             let free_gib = ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0);
             // VideoVae INT8 keeps both FP16 arena (~4.5 GiB) + INT8 linear copies (~2.25 GiB)
-            // + AudioVae (~0.76 GiB) + decode scratch (~2.35 GiB) + NVENC (~0.4 GiB) ≈ 10.3 GiB peak.
+            // + optional AudioVae (~0.76 GiB) + decode scratch (~2.35 GiB) + NVENC (~0.4 GiB) ≈ 10.3 GiB peak.
             // FP16 VideoVae skips the +2.25 GiB INT8 copies ≈ 7.9 GiB peak.
-            let needed_gib = if any_vae_int8 { 11.8 } else { 9.5 };
+            // Skip ~0.8 GiB AudioVae VRAM headroom when all cuts are --video-only.
+            let audio_gib = if any_audio_decode { 0.8 } else { 0.0 };
+            let needed_gib = (if any_vae_int8 { 11.0 } else { 8.7 }) + audio_gib;
             if free_gib < needed_gib {
                 if let Some(cached) = dit_cache.as_mut() {
                     if let Err(e) = cached.park_if_resident(ctx, "Phase 3 VAE Decode") {
@@ -3215,14 +3271,19 @@ pub fn run_cuts_with_cache(
         let t_p3 = Instant::now();
         let t_vdec_l = Instant::now();
         let vvae_dec = VideoVae::load_with_opts(ctx, ring, &models.video_vae_path, false, true, any_vae_int8)?;
-        let avae_dec = AudioVae::load(ctx, ring, &models.audio_vae_path, false)?;
+        let avae_dec = if any_audio_decode {
+            Some(AudioVae::load(ctx, ring, &models.audio_vae_path, false)?)
+        } else {
+            None
+        };
         println!(
-            "[Phase 3] Loaded Video VAE (dec{}) + Audio VAE (dec) in {:.3}s",
+            "[Phase 3] Loaded Video VAE (dec{}){} in {:.3}s",
             if any_vae_int8 { ", INT8-W8A8 ready" } else { ", FP16" },
+            if avae_dec.is_some() { " + Audio VAE (dec)" } else { " (video-only, Audio VAE skipped)" },
             t_vdec_l.elapsed().as_secs_f64()
         );
         for s in &sampled {
-            decode_and_export_cut(ctx, &vvae_dec, &avae_dec, s)?;
+            decode_and_export_cut(ctx, &vvae_dec, avae_dec.as_ref(), s)?;
         }
         drop(vvae_dec);
         drop(avae_dec);
@@ -3423,6 +3484,7 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
     if let Some(v) = get_bool(obj, "video_vae_int8") { base.video_vae_int8 = v; }
     if let Some(v) = get_str(obj, "cond_cache_dir") { base.cond_cache_dir = Some(v); }
     if let Some(v) = get_bool(obj, "export_preview") { base.export_preview = v; }
+    if let Some(v) = get_bool(obj, "video_only") { base.video_only = v; }
     let shared_ref_images = get_str_arr(obj, "shared_ref_images");
 
     let cuts_arr = obj
@@ -3525,6 +3587,7 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
         c.lock_audio_wav = get_str(co, "lock_audio_wav");
         c.silence = get_bool(co, "silence")
             .unwrap_or(c.dialogue_wav.is_none() && c.lock_audio_wav.is_none());
+        if let Some(v) = get_bool(co, "video_only") { c.video_only = v; }
         c.out_prefix = get_str(co, "out_prefix")
             .unwrap_or_else(|| format!("output/{}", c.id));
         cuts.push(c);
@@ -3679,5 +3742,33 @@ mod tests {
         assert!(req.pv_skip_log2 <= -100.0);
         assert!((req.previz_scale - 0.5).abs() < 1e-6);
         assert!(req.video_vae_int8);
+        assert!(!req.video_only);
+    }
+
+    #[test]
+    fn video_only_preserves_prepared_cut_cache_key_and_validates() {
+        let models = ModelPaths::default();
+        let mut req_normal = CutRequest::default();
+        req_normal.prompt = "A cheerful child exploring a sunny meadow.".to_string();
+        req_normal.silence = true;
+
+        let mut req_video_only = req_normal.clone();
+        req_video_only.video_only = true;
+
+        assert!(validate_cut(&req_video_only).is_ok());
+
+        let mut req_dialogue = CutRequest::default();
+        req_dialogue.video_only = true;
+        req_dialogue.dialogue_wav = Some("voice.wav".to_string());
+        assert!(validate_cut(&req_dialogue).is_ok());
+
+        let mut req_locked = CutRequest::default();
+        req_locked.video_only = true;
+        req_locked.lock_audio_wav = Some("lock.wav".to_string());
+        assert!(validate_cut(&req_locked).is_ok());
+
+        let key_normal = cond_cache::prepared_cut_cache_key(&models, &req_normal).unwrap();
+        let key_video_only = cond_cache::prepared_cut_cache_key(&models, &req_video_only).unwrap();
+        assert_eq!(key_normal, key_video_only);
     }
 }

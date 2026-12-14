@@ -239,9 +239,10 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 
 | オプション | 引数 | 既定値 | 説明 |
 |---|---|---|---|
-| `--cond-cache-dir` | `<dir>` | 環境変数 `H3_COND_CACHE_DIR` | Phase 1 2 段ディスクキャッシュ保存先（フル `PreparedCut` ＋ アセット別 Video VAE latent） |
+| `--cond-cache-dir` | `<dir>` | 環境変数 `H3_COND_CACHE_DIR` | Phase 1 ディスクキャッシュ保存先（フル `PreparedCut` `.h3pc` ＋ アセット別 Video VAE latent `.h3ml` ＋ 無音 Audio VAE latent `.h3sa`） |
 | `--out` | `<prefix>` | `output/h3_cut` | 出力ファイル接頭辞。`<prefix>_master_10bit444.mp4` / `<prefix>_preview_8bit420.mp4` / `<prefix>.wav` を書き出し |
 | `--no-preview` | フラグ | OFF | 8-bit 4:2:0 H.264 プレビュー動画の書き出しを省略（10-bit 4:4:4 原本と WAV のみ出力） |
+| `--video-only` | フラグ | OFF | Phase 3 の Audio VAE デコード、`.wav` 出力、MP4 への AAC 音声多重化を省略（映像のみ MP4 出力・VRAM 約 0.8–1.0 GiB 削減）。`--silence` + `--cond-cache-dir` 併用時は `.h3sa` 無音キャッシュにより 2 回目以降の Phase 1a Audio VAE 読込もスキップ |
 | `--device` | `<id>` | 自動（5090 優先） | CUDA デバイス番号を直接指定 |
 | `--pci-bus` | `<hex>` | なし | PCI バス ID（16 進数：`02`, `04`, `07`, `AF` 等）で GPU を厳密ピン留め |
 | `--cancel-file` | `<path>` | なし | 指定ファイルが作成されたら現在実行中の 1〜2 層を終えて `cudaDeviceReset()` で安全終了 |
@@ -297,8 +298,9 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 - `dense_fp8_hq`: `true`（既定）で 100% Dense ハイブリッド HQ を一括指定（`--dense-fp8-hq` 相当）
 - `previz_scale`: プリビズの空間解像度倍率（既定 `0.5`、`--previz-scale` 相当）
 - `video_vae_int8`: `true`（既定）で Phase 3 Video VAE デコーダを融合 W8A8 CUTLASS INT8 実行（`false` で厳密 FP16）
+- `video_only`: `true` で Phase 3 の Audio VAE デコード・`.wav` 出力・MP4 への AAC 音声多重化を省略（既定 `false`、`cuts[]` ごとの混在・上書きにも対応）
 - `guide_keys`: `[frame_idx, path]`（または `[path, frame_idx]`）の配列
-- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`
+- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `video_only`, `out_prefix`
 
 ---
 

@@ -879,6 +879,7 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --cond-cache-dir <dir>            Disk cache dir for Phase 1 conditioning & media latents (also env H3_COND_CACHE_DIR)
   --out <prefix>                    Output prefix (writes _master_10bit444.mp4, _preview_8bit420.mp4, .wav)
   --no-preview                      Skip 8-bit 4:2:0 H.264 preview stream
+  --video-only                      Skip Audio VAE decode, .wav export, and MP4 audio muxing (video-only output)
   --device <id>                     CUDA device index (default: auto RTX 5090)
   --pci-bus <hex>                   Pin GPU by PCI bus ID hex (e.g. 02/04 for 5090, 07 for 4090)
   --cancel-file <path>              Gracefully stop after current GPU layer & reset device when file appears
@@ -1169,6 +1170,7 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
             "--cond-cache-dir" => req.cond_cache_dir = Some(next(&mut i, flag)?),
             "--out" => req.out_prefix = next(&mut i, flag)?,
             "--no-preview" => req.export_preview = false,
+            "--video-only" => req.video_only = true,
             "--device" => {
                 let s = next(&mut i, flag)?;
                 device = Some(s.parse().map_err(|_| format!("invalid --device '{}'", s))?);
@@ -1726,5 +1728,48 @@ fn main() {
             eprintln!("Unknown command '{}'", other);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_generate_args_video_only_defaults_false_and_combines_cleanly() {
+        let default_parsed = parse_generate_args(&to_args(&[])).unwrap();
+        assert!(!default_parsed.req.video_only);
+
+        let vo_silence = parse_generate_args(&to_args(&[
+            "--video-only",
+            "--silence",
+            "--no-preview",
+        ]))
+        .unwrap();
+        assert!(vo_silence.req.video_only);
+        assert!(vo_silence.req.silence);
+        assert!(!vo_silence.req.export_preview);
+
+        let vo_dialogue = parse_generate_args(&to_args(&[
+            "--video-only",
+            "--dialogue-wav",
+            "voice.wav",
+        ]))
+        .unwrap();
+        assert!(vo_dialogue.req.video_only);
+        assert_eq!(vo_dialogue.req.dialogue_wav.as_deref(), Some("voice.wav"));
+
+        let vo_lock = parse_generate_args(&to_args(&[
+            "--video-only",
+            "--lock-audio-wav",
+            "lock.wav",
+        ]))
+        .unwrap();
+        assert!(vo_lock.req.video_only);
+        assert_eq!(vo_lock.req.lock_audio_wav.as_deref(), Some("lock.wav"));
     }
 }
