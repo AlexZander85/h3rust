@@ -879,6 +879,10 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --cond-cache-dir <dir>            Disk cache dir for Phase 1 conditioning & media latents (also env H3_COND_CACHE_DIR)
   --out <prefix>                    Output prefix (writes _master_10bit444.mp4, _preview_8bit420.mp4, .wav)
   --no-preview                      Skip 8-bit 4:2:0 H.264 preview stream
+  --qc-sheet <path|auto>            Export native QC contact sheet (.jpg/.png/.webp, or 'auto' -> <out>_qc_sheet.jpg)
+  --qc-grid <CxR>                   Contact sheet grid cols x rows (default: 4x2; 1..=12 each, max 64 tiles)
+  --qc-tile-width <px>              Contact sheet tile width in px (default: 0 = auto min(width, 480); >= 64)
+  --no-qc-labels                    Disable 5x7 frame/time label overlay on QC contact sheet tiles
   --device <id>                     CUDA device index (default: auto RTX 5090)
   --pci-bus <hex>                   Pin GPU by PCI bus ID hex (e.g. 02/04 for 5090, 07 for 4090)
   --cancel-file <path>              Gracefully stop after current GPU layer & reset device when file appears
@@ -1169,6 +1173,18 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
             "--cond-cache-dir" => req.cond_cache_dir = Some(next(&mut i, flag)?),
             "--out" => req.out_prefix = next(&mut i, flag)?,
             "--no-preview" => req.export_preview = false,
+            "--qc-sheet" => req.qc_sheet_path = Some(next(&mut i, flag)?),
+            "--qc-grid" => {
+                let s = next(&mut i, flag)?;
+                req.qc_grid = io_media::parse_qc_grid(&s)?;
+            }
+            "--qc-tile-width" => {
+                let s = next(&mut i, flag)?;
+                req.qc_tile_width = s
+                    .parse()
+                    .map_err(|_| format!("invalid --qc-tile-width '{}'", s))?;
+            }
+            "--no-qc-labels" => req.qc_labels = false,
             "--device" => {
                 let s = next(&mut i, flag)?;
                 device = Some(s.parse().map_err(|_| format!("invalid --device '{}'", s))?);
@@ -1726,5 +1742,43 @@ fn main() {
             eprintln!("Unknown command '{}'", other);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_generate_args_qc_sheet_flags() {
+        let def = parse_generate_args(&[]).unwrap();
+        assert!(def.req.qc_sheet_path.is_none());
+        assert_eq!(def.req.qc_grid, (4, 2));
+        assert_eq!(def.req.qc_tile_width, 0);
+        assert!(def.req.qc_labels);
+
+        let args: Vec<String> = [
+            "--qc-sheet",
+            "auto",
+            "--qc-grid",
+            "3X2",
+            "--qc-tile-width",
+            "320",
+            "--no-qc-labels",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_generate_args(&args).unwrap();
+        assert_eq!(parsed.req.qc_sheet_path.as_deref(), Some("auto"));
+        assert_eq!(parsed.req.qc_grid, (3, 2));
+        assert_eq!(parsed.req.qc_tile_width, 320);
+        assert!(!parsed.req.qc_labels);
+
+        let bad_grid: Vec<String> = ["--qc-grid", "10x10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_generate_args(&bad_grid).is_err());
     }
 }

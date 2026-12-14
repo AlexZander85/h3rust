@@ -242,6 +242,10 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 | `--cond-cache-dir` | `<dir>` | 環境変数 `H3_COND_CACHE_DIR` | Phase 1 2 段ディスクキャッシュ保存先（フル `PreparedCut` ＋ アセット別 Video VAE latent） |
 | `--out` | `<prefix>` | `output/h3_cut` | 出力ファイル接頭辞。`<prefix>_master_10bit444.mp4` / `<prefix>_preview_8bit420.mp4` / `<prefix>.wav` を書き出し |
 | `--no-preview` | フラグ | OFF | 8-bit 4:2:0 H.264 プレビュー動画の書き出しを省略（10-bit 4:4:4 原本と WAV のみ出力） |
+| `--qc-sheet` | `<path\|auto>` | なし（OFF） | デコード済み RGB フレームからネイティブ QC コンタクトシートを書き出し（`.jpg`/`.png`/`.webp` 対応、`auto` で `<out>_qc_sheet.jpg`、`{id}` 展開対応、NVENC と並列出力） |
+| `--qc-grid` | `<CxR>` | `4x2` | QC コンタクトシートのグリッド列数×行数（各 `1..=12`、最大 `64` タイル） |
+| `--qc-tile-width` | `<px>` | `0`（自動） | 1 タイルの幅（`0`＝`min(width, 480)`、`>= 64` の偶数に自動丸め） |
+| `--no-qc-labels` | フラグ | OFF（ラベル ON） | 各タイル左上の 5×7 フレーム番号・秒数ラベル（`f000 0.0s`）を非表示にする |
 | `--device` | `<id>` | 自動（5090 優先） | CUDA デバイス番号を直接指定 |
 | `--pci-bus` | `<hex>` | なし | PCI バス ID（16 進数：`02`, `04`, `07`, `AF` 等）で GPU を厳密ピン留め |
 | `--cancel-file` | `<path>` | なし | 指定ファイルが作成されたら現在実行中の 1〜2 層を終えて `cudaDeviceReset()` で安全終了 |
@@ -298,7 +302,8 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 - `previz_scale`: プリビズの空間解像度倍率（既定 `0.5`、`--previz-scale` 相当）
 - `video_vae_int8`: `true`（既定）で Phase 3 Video VAE デコーダを融合 W8A8 CUTLASS INT8 実行（`false` で厳密 FP16）
 - `guide_keys`: `[frame_idx, path]`（または `[path, frame_idx]`）の配列
-- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`
+- `qc_sheet` / `qc_grid` / `qc_tile_width` / `qc_labels`: ネイティブ QC コンタクトシート出力設定（ルート指定時は全カットに適用；`"auto"` で `<out_prefix>_qc_sheet.jpg`、`{id}` テンプレート対応、複数カットで固定パス指定時は拡張子前に `_<cut.id>` を自動付与）
+- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`, `qc_sheet`, `qc_grid`, `qc_tile_width`, `qc_labels`
 
 ---
 

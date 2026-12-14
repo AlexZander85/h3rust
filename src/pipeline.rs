@@ -9,8 +9,9 @@ use crate::dit::{
 };
 use crate::ffi::{self, cuda_check};
 use crate::io_media::{
-    DualFfmpegPipe, load_audio_stereo_32khz, load_image_rgb_f32, load_video_rgb_f32_fps,
-    load_video_tail_rgb_and_audio, make_silence_stereo_32khz, probe_image_size,
+    DualFfmpegPipe, QcSheetConfig, compose_qc_sheet_rgb24, load_audio_stereo_32khz,
+    load_image_rgb_f32, load_video_rgb_f32_fps, load_video_tail_rgb_and_audio,
+    make_silence_stereo_32khz, parse_qc_grid, probe_image_size, write_rgb24_image_via_ffmpeg,
     write_wav_stereo_16bit,
 };
 use crate::json::{self, JsonValue};
@@ -345,6 +346,11 @@ pub struct CutRequest {
     pub cond_cache_dir: Option<String>,
     pub out_prefix: String,
     pub export_preview: bool,
+    /// Optional native QC contact-sheet output path (".png"/".jpg"/".webp", or "auto" -> "<out_prefix>_qc_sheet.jpg").
+    pub qc_sheet_path: Option<String>,
+    pub qc_grid: (usize, usize),
+    pub qc_tile_width: usize,
+    pub qc_labels: bool,
     // Verification / debugging hooks:
     pub init_noise_v_path: Option<String>,
     pub init_noise_a_path: Option<String>,
@@ -447,6 +453,10 @@ impl Default for CutRequest {
                 .filter(|s| !s.trim().is_empty()),
             out_prefix: "output/h3_cut".to_string(),
             export_preview: true,
+            qc_sheet_path: None,
+            qc_grid: (4, 2),
+            qc_tile_width: 0,
+            qc_labels: true,
             init_noise_v_path: None,
             init_noise_a_path: None,
             dump_latent_dir: None,
@@ -582,7 +592,45 @@ fn validate_cut(req: &CutRequest) -> Result<(), String> {
     for &(f_idx, _) in &req.guide_keys {
         resolve_guide_frame_idx(f_idx, frame_count)?;
     }
+    let (qc_cols, qc_rows) = req.qc_grid;
+    if !(1..=12).contains(&qc_cols) || !(1..=12).contains(&qc_rows) || qc_cols * qc_rows > 64 {
+        return Err(format!(
+            "Invalid --qc-grid {}x{} (cols and rows must be 1..=12 and cols*rows <= 64)",
+            qc_cols, qc_rows
+        ));
+    }
+    if req.qc_tile_width != 0 && req.qc_tile_width < 64 {
+        return Err(format!(
+            "Invalid --qc-tile-width {} (must be 0 for auto or >= 64)",
+            req.qc_tile_width
+        ));
+    }
+    if let Some(ref qc_path) = req.qc_sheet_path {
+        if qc_path.trim().is_empty() {
+            return Err("--qc-sheet path cannot be empty".to_string());
+        }
+    }
     Ok(())
+}
+
+fn resolve_qc_sheet_path(spec: &str, out_prefix: &str, cut_id: &str) -> PathBuf {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        PathBuf::from(format!("{}_qc_sheet.jpg", out_prefix))
+    } else {
+        PathBuf::from(trimmed.replace("{id}", cut_id))
+    }
+}
+
+fn append_id_before_ext(path: &str, cut_id: &str) -> String {
+    let last_sep = path.rfind(['/', '\\']);
+    let ext_dot = path
+        .rfind('.')
+        .filter(|&dot| last_sep.map_or(true, |sep| dot > sep + 1));
+    match ext_dot {
+        Some(dot) => format!("{}_{}{}", &path[..dot], cut_id, &path[dot..]),
+        None => format!("{}_{}", path, cut_id),
+    }
 }
 
 struct MediaPreparedCut {
@@ -2640,74 +2688,114 @@ fn decode_and_export_cut(
         write_f32_bin(&d.join(format!("{}_audio_wav.bin", req.id)), &stereo)?;
     }
 
+    // Optional native QC contact sheet: compose small RGB24 grid on CPU (~3-6 ms) and encode via
+    // FFmpeg on a background thread concurrently with GPU BT.709 + DualFfmpegPipe!
+    let qc_handle = if let Some(ref qc_spec) = req.qc_sheet_path {
+        let t_qc = Instant::now();
+        let qc_path = resolve_qc_sheet_path(qc_spec, &req.out_prefix, &req.id);
+        let qc_cfg = QcSheetConfig {
+            cols: req.qc_grid.0,
+            rows: req.qc_grid.1,
+            tile_width: req.qc_tile_width,
+            draw_labels: req.qc_labels,
+        };
+        let (qc_rgb, qc_w, qc_h) =
+            compose_qc_sheet_rgb24(&vid_tchw, out_t, out_h, out_w, req.fps as u32, &qc_cfg)?;
+        let qc_path_bg = qc_path.clone();
+        let handle = std::thread::spawn(move || -> Result<f64, String> {
+            write_rgb24_image_via_ffmpeg(&qc_path_bg, &qc_rgb, qc_w, qc_h)?;
+            Ok(t_qc.elapsed().as_secs_f64())
+        });
+        Some((qc_path, req.qc_grid, qc_w, qc_h, handle))
+    } else {
+        None
+    };
+
     // 3. GPU BT.709 Dual Conversion (10-bit 4:4:4 + 8-bit 4:2:0) -> Simultaneous Dual FFmpeg Pipe!
     let t_enc = Instant::now();
     let master_path = PathBuf::from(format!("{}_master_10bit444.mp4", req.out_prefix));
     let preview_path = PathBuf::from(format!("{}_preview_8bit420.mp4", req.out_prefix));
-    let mut pipe = DualFfmpegPipe::spawn(
-        &master_path,
-        if req.export_preview {
-            Some(preview_path.as_path())
-        } else {
-            None
-        },
-        Some(wav_path.as_path()),
-        out_w,
-        out_h,
-        req.fps as u32,
-        out_t,
-        ctx.device_id,
-    )?;
-
-    let hw = out_h * out_w;
-    let rgb_frame_gpu = GpuBuf::alloc(3 * hw * 4);
-    let yuv444_10_gpu = GpuBuf::alloc(3 * hw * 2);
-    let yuv420_8_gpu = GpuBuf::alloc(hw + hw / 2);
-
-    let mut yuv444_host = vec![0u8; 3 * hw * 2];
-    let mut yuv420_host = vec![0u8; hw + hw / 2];
-    let stream = ctx.compute_stream();
-
-    let frame_elems = 3 * hw;
-    for t in 0..out_t {
-        // vid_tchw is already frame-major [T, 3, H, W] -> zero CPU transpose!
-        let frame_slice = &vid_tchw[t * frame_elems..(t + 1) * frame_elems];
-        rgb_frame_gpu.copy_from_host(
-            unsafe {
-                std::slice::from_raw_parts(
-                    frame_slice.as_ptr() as *const u8,
-                    frame_slice.len() * 4,
-                )
+    let export_res: Result<(), String> = (|| {
+        let mut pipe = DualFfmpegPipe::spawn(
+            &master_path,
+            if req.export_preview {
+                Some(preview_path.as_path())
+            } else {
+                None
             },
-            stream,
-        );
-        cuda_check(
-            unsafe {
-                ffi::h3_rgb_to_bt709_dual(
-                    ctx.raw,
-                    rgb_frame_gpu.ptr as *const f32,
-                    yuv444_10_gpu.ptr as *mut u16,
-                    yuv420_8_gpu.ptr as *mut u8,
-                    out_h as i32,
-                    out_w as i32,
-                )
-            },
-            "rgb_to_bt709_dual",
-        );
-        yuv444_10_gpu.copy_to_host(&mut yuv444_host, stream);
-        if req.export_preview {
-            yuv420_8_gpu.copy_to_host(&mut yuv420_host, stream);
+            Some(wav_path.as_path()),
+            out_w,
+            out_h,
+            req.fps as u32,
+            out_t,
+            ctx.device_id,
+        )?;
+
+        let hw = out_h * out_w;
+        let rgb_frame_gpu = GpuBuf::alloc(3 * hw * 4);
+        let yuv444_10_gpu = GpuBuf::alloc(3 * hw * 2);
+        let yuv420_8_gpu = GpuBuf::alloc(hw + hw / 2);
+
+        let mut yuv444_host = vec![0u8; 3 * hw * 2];
+        let mut yuv420_host = vec![0u8; hw + hw / 2];
+        let stream = ctx.compute_stream();
+
+        let frame_elems = 3 * hw;
+        for t in 0..out_t {
+            // vid_tchw is already frame-major [T, 3, H, W] -> zero CPU transpose!
+            let frame_slice = &vid_tchw[t * frame_elems..(t + 1) * frame_elems];
+            rgb_frame_gpu.copy_from_host(
+                unsafe {
+                    std::slice::from_raw_parts(
+                        frame_slice.as_ptr() as *const u8,
+                        frame_slice.len() * 4,
+                    )
+                },
+                stream,
+            );
+            cuda_check(
+                unsafe {
+                    ffi::h3_rgb_to_bt709_dual(
+                        ctx.raw,
+                        rgb_frame_gpu.ptr as *const f32,
+                        yuv444_10_gpu.ptr as *mut u16,
+                        yuv420_8_gpu.ptr as *mut u8,
+                        out_h as i32,
+                        out_w as i32,
+                    )
+                },
+                "rgb_to_bt709_dual",
+            );
+            yuv444_10_gpu.copy_to_host(&mut yuv444_host, stream);
+            if req.export_preview {
+                yuv420_8_gpu.copy_to_host(&mut yuv420_host, stream);
+            }
+            ctx.sync();
+            pipe.write_frame(&yuv444_host, &yuv420_host)?;
         }
-        ctx.sync();
-        pipe.write_frame(&yuv444_host, &yuv420_host)?;
+        pipe.finish()?;
+        println!(
+            "  [{}] Exported BT.709 Master ({:?}) + Preview in {:.3}s",
+            req.id,
+            master_path,
+            t_enc.elapsed().as_secs_f64()
+        );
+        Ok(())
+    })();
+
+    if let Some((qc_path, (qc_cols, qc_rows), qc_w, qc_h, handle)) = qc_handle {
+        let qc_res = handle
+            .join()
+            .map_err(|_| "QC sheet writer thread panicked".to_string())?;
+        if export_res.is_ok() {
+            let qc_secs = qc_res?;
+            println!(
+                "  [{}] Exported QC sheet ({}x{}, {}x{}) -> {:?} in {:.3}s",
+                req.id, qc_cols, qc_rows, qc_w, qc_h, qc_path, qc_secs
+            );
+        }
     }
-    pipe.finish()?;
-    println!(
-        "  [{}] Exported BT.709 Master ({:?}) + Preview in {:.3}s",
-        req.id,
-        master_path,
-        t_enc.elapsed().as_secs_f64()
-    );
+    export_res?;
     Ok(())
 }
 
@@ -3423,6 +3511,15 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
     if let Some(v) = get_bool(obj, "video_vae_int8") { base.video_vae_int8 = v; }
     if let Some(v) = get_str(obj, "cond_cache_dir") { base.cond_cache_dir = Some(v); }
     if let Some(v) = get_bool(obj, "export_preview") { base.export_preview = v; }
+    if let Some(v) = get_str(obj, "qc_sheet") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            base.qc_sheet_path = Some(trimmed.to_string());
+        }
+    }
+    if let Some(v) = get_str(obj, "qc_grid") { base.qc_grid = parse_qc_grid(&v)?; }
+    if let Some(v) = get_usize(obj, "qc_tile_width") { base.qc_tile_width = v; }
+    if let Some(v) = get_bool(obj, "qc_labels") { base.qc_labels = v; }
     let shared_ref_images = get_str_arr(obj, "shared_ref_images");
 
     let cuts_arr = obj
@@ -3527,6 +3624,27 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
             .unwrap_or(c.dialogue_wav.is_none() && c.lock_audio_wav.is_none());
         c.out_prefix = get_str(co, "out_prefix")
             .unwrap_or_else(|| format!("output/{}", c.id));
+        if let Some(jv) = co.get("qc_sheet") {
+            if matches!(jv, JsonValue::Null) {
+                c.qc_sheet_path = None;
+            } else if let Some(s) = jv.as_str() {
+                let trimmed = s.trim();
+                c.qc_sheet_path = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+        } else if cuts_arr.len() > 1 {
+            if let Some(ref root_qc) = c.qc_sheet_path {
+                if !root_qc.trim().eq_ignore_ascii_case("auto") && !root_qc.contains("{id}") {
+                    c.qc_sheet_path = Some(append_id_before_ext(root_qc, &c.id));
+                }
+            }
+        }
+        if let Some(v) = get_str(co, "qc_grid") { c.qc_grid = parse_qc_grid(&v)?; }
+        if let Some(v) = get_usize(co, "qc_tile_width") { c.qc_tile_width = v; }
+        if let Some(v) = get_bool(co, "qc_labels") { c.qc_labels = v; }
         cuts.push(c);
     }
 
@@ -3679,5 +3797,62 @@ mod tests {
         assert!(req.pv_skip_log2 <= -100.0);
         assert!((req.previz_scale - 0.5).abs() < 1e-6);
         assert!(req.video_vae_int8);
+        assert!(req.qc_sheet_path.is_none());
+        assert_eq!(req.qc_grid, (4, 2));
+        assert_eq!(req.qc_tile_width, 0);
+        assert!(req.qc_labels);
+    }
+
+    #[test]
+    fn validate_cut_checks_qc_sheet_constraints() {
+        let mut req = CutRequest::default();
+        assert!(validate_cut(&req).is_ok());
+
+        req.qc_grid = (0, 2);
+        assert!(validate_cut(&req).is_err());
+        req.qc_grid = (13, 2);
+        assert!(validate_cut(&req).is_err());
+        req.qc_grid = (9, 8);
+        assert!(validate_cut(&req).is_err());
+        req.qc_grid = (4, 2);
+
+        req.qc_tile_width = 32;
+        assert!(validate_cut(&req).is_err());
+        req.qc_tile_width = 64;
+        assert!(validate_cut(&req).is_ok());
+        req.qc_tile_width = 0;
+
+        req.qc_sheet_path = Some("   ".to_string());
+        assert!(validate_cut(&req).is_err());
+        req.qc_sheet_path = Some("auto".to_string());
+        assert!(validate_cut(&req).is_ok());
+    }
+
+    #[test]
+    fn qc_sheet_path_resolution_and_batch_suffix() {
+        assert_eq!(
+            resolve_qc_sheet_path("auto", "output/cut01", "cut01"),
+            PathBuf::from("output/cut01_qc_sheet.jpg")
+        );
+        assert_eq!(
+            resolve_qc_sheet_path("AUTO", "output/cut01", "cut01"),
+            PathBuf::from("output/cut01_qc_sheet.jpg")
+        );
+        assert_eq!(
+            resolve_qc_sheet_path("out/{id}_sheet.png", "output/cut01", "shot_a"),
+            PathBuf::from("out/shot_a_sheet.png")
+        );
+        assert_eq!(
+            append_id_before_ext("output/batch.jpg", "cut02"),
+            "output/batch_cut02.jpg"
+        );
+        assert_eq!(
+            append_id_before_ext(r"dir.v1\sheet.png", "cut02"),
+            r"dir.v1\sheet_cut02.png"
+        );
+        assert_eq!(
+            append_id_before_ext("dir.v1/sheet", "cut02"),
+            "dir.v1/sheet_cut02"
+        );
     }
 }
