@@ -301,9 +301,19 @@ pub struct CutRequest {
     pub shift_audio: f64,
     pub denoise: f64,
     pub visual_cond_noise_aug: f64, // ComfyUI VISUAL_COND_TIMESTEP = 0.999 (1.0 disables noise aug)
+    /// Optional noise aug level specifically for RefImage (None = inherit `visual_cond_noise_aug`).
+    pub ref_cond_noise_aug: Option<f64>,
     pub audio_cond_noise_aug: f64,  // ComfyUI AUDIO_COND_TIMESTEP = 1.0 (1.0 disables noise aug)
     pub ref_image_size: String, // "match" or "max"
+    /// Spatial scale factor for Video-VAE encoding of `--ref-image` (default: 1.0 = native; 0.25..=1.0).
+    /// Qwen3-VL vision input always keeps full `(tw, th)` resolution.
+    pub ref_image_scale: f32,
+    /// Experimental extra temporal RoPE gap added between Ref blocks and Keyframe/Audio/Video (default: 0.0; 0.0..=64.0).
+    pub ref_rope_t_gap: f64,
     pub is_fl2va_mode: bool,    // if true and no refs, first/last keyframes also enter Qwen as <Picture 1>/<Picture 2>
+    /// If true, abort before GPU init / weight load when Ref2VA is invoked with 0 visual anchors
+    /// (or FL2VA is paired with ref_images/ref_videos/ref2v_turbo). Also via H3_STRICT_REF_GUARD=1.
+    pub strict_ref_guard: bool,
     // User's 4 Ref2VA inputs:
     pub ref_videos: Vec<String>,              // up to 3 gray previz videos (24fps, 17k+5, <= 140/141 frames)
     pub ref_video_audios: Vec<(usize, String)>, // (1-based ref_video index, audio path)
@@ -410,9 +420,13 @@ impl Default for CutRequest {
             shift_audio: 3.0,
             denoise: 1.0,
             visual_cond_noise_aug: VISUAL_COND_TIMESTEP,
+            ref_cond_noise_aug: None,
             audio_cond_noise_aug: AUDIO_COND_TIMESTEP,
             ref_image_size: "match".to_string(),
+            ref_image_scale: 1.0,
+            ref_rope_t_gap: 0.0,
             is_fl2va_mode: false,
+            strict_ref_guard: env_flag_enabled("H3_STRICT_REF_GUARD"),
             ref_videos: Vec::new(),
             ref_video_audios: Vec::new(),
             ref_images: Vec::new(),
@@ -493,8 +507,8 @@ struct SampledCut {
 
 #[derive(Default)]
 struct ConditionCache {
-    /// Cached encoded ref images: key = (path, target_w, target_h) -> (latent [24,1,lh,lw], rgb_hwc)
-    ref_images: HashMap<(String, usize, usize), (Vec<f32>, Vec<f32>)>,
+    /// Cached encoded ref images: key = (path, qwen_w, qwen_h, vae_w, vae_h) -> (latent [24,1,lh,lw], rgb_hwc)
+    ref_images: HashMap<(String, usize, usize, usize, usize), (Vec<f32>, Vec<f32>)>,
     /// Cached encoded keyframe images: key = (path, target_w, target_h, cover_crop) -> (latent [24,1,lh,lw], rgb_hwc)
     keyframes: HashMap<(String, usize, usize, bool), (Vec<f32>, Vec<f32>)>,
     /// Cached encoded silence audio latent: key = audio_t -> [32, 2, audio_t]
@@ -548,6 +562,106 @@ fn apply_cond_noise_aug(rows: &mut [f32], aug: f64, seed: u64) {
     }
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Pre-flight check preventing accidental out-of-distribution pure-T2V runs on Ref2VA
+/// (0 visual refs and 0 visual keyframes, even when `--silence` / audio-only keyframes are set)
+/// as well as FL2VA + Ref2VA-input/LoRA mismatches.
+pub fn check_ref2va_visual_guard(
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    req: &CutRequest,
+    strict: bool,
+) -> Result<(), String> {
+    let dit_low = Path::new(&models.dit_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_fl2va_model = dit_low.contains("fl2v");
+    let is_ref2va_model = dit_low.contains("ref2v") || dit_low.contains("r2v") || !is_fl2va_model;
+    let has_ref2v_turbo = loras.iter().any(|l| {
+        let n = Path::new(&l.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        n.contains("ref2v") && n.contains("turbo")
+    });
+    let has_visual_ref = !req.ref_images.is_empty() || !req.ref_videos.is_empty();
+    let has_visual_key = req.first_key.is_some()
+        || req.last_key.is_some()
+        || !req.guide_keys.is_empty()
+        || req.guide_video.is_some();
+
+    if is_ref2va_model && !has_visual_ref && !has_visual_key {
+        let fl2va_installed = Path::new(&resolve_model_path("fl2va")).is_file();
+        let fl2va_hint = if fl2va_installed {
+            " (installed locally)"
+        } else {
+            " (not installed; run setup_h3rust.bat --with-fl2va)"
+        };
+        let turbo_tag = if has_ref2v_turbo {
+            " + ref2v_turbo LoRA"
+        } else {
+            ""
+        };
+        let msg = format!(
+            "[WARN][{}] Ref2VA model{} invoked with 0 visual refs and 0 keyframes (pure T2V). \
+             This is out-of-distribution for ref2va{} and may produce top-edge band/grid or vertical streak artifacts. \
+             Recommended: pass --first-key / --guide-key / --ref-image, or switch to --model fl2va{}.",
+            req.id, turbo_tag, turbo_tag, fl2va_hint
+        );
+        if strict {
+            return Err(format!("{} (blocked by --strict-ref-guard)", msg));
+        }
+        eprintln!("{}", msg);
+        return Ok(());
+    }
+
+    if is_ref2va_model && !has_visual_ref && has_visual_key && !req.is_fl2va_mode {
+        eprintln!(
+            "[NOTE][{}] Ref2VA invoked with visual keyframe(s) and 0 refs without --fl2va-mode: \
+             keyframe(s) will condition Video VAE (CondVideo) only, not Qwen3-VL <Picture 1>. \
+             Add --fl2va-mode or --ref-image if you also want VLM visual conditioning.",
+            req.id
+        );
+        return Ok(());
+    }
+
+    if is_fl2va_model && (has_visual_ref || has_ref2v_turbo) {
+        let mut reasons = Vec::new();
+        if has_visual_ref {
+            reasons.push("visual refs (--ref-image/--ref-video)");
+        }
+        if has_ref2v_turbo {
+            reasons.push("ref2v_turbo LoRA");
+        }
+        let msg = format!(
+            "[WARN][{}] FL2VA model invoked with {} which targets Ref2VA weights. \
+             Recommended: switch to --model ref2va or remove incompatible Ref2VA inputs/LoRA.",
+            req.id,
+            reasons.join(" and ")
+        );
+        if strict {
+            return Err(format!("{} (blocked by --strict-ref-guard)", msg));
+        }
+        eprintln!("{}", msg);
+    }
+
+    Ok(())
+}
+
 fn validate_cut(req: &CutRequest) -> Result<(), String> {
     if req.width % 32 != 0 || req.height % 32 != 0 {
         return Err(format!(
@@ -581,6 +695,26 @@ fn validate_cut(req: &CutRequest) -> Result<(), String> {
     let frame_count = align_frame_count(req.frames);
     for &(f_idx, _) in &req.guide_keys {
         resolve_guide_frame_idx(f_idx, frame_count)?;
+    }
+    if !(0.25..=1.0).contains(&req.ref_image_scale) {
+        return Err(format!(
+            "--ref-image-scale {} is out of range (expected 0.25..=1.0)",
+            req.ref_image_scale
+        ));
+    }
+    if let Some(v) = req.ref_cond_noise_aug {
+        if !(0.0..=1.0).contains(&v) {
+            return Err(format!(
+                "--ref-cond-noise-aug {} is out of range (expected 0.0..=1.0)",
+                v
+            ));
+        }
+    }
+    if !(0.0..=64.0).contains(&req.ref_rope_t_gap) {
+        return Err(format!(
+            "--ref-rope-t-gap {} is out of range (expected 0.0..=64.0)",
+            req.ref_rope_t_gap
+        ));
     }
     Ok(())
 }
@@ -662,9 +796,11 @@ fn build_cond_rows(
     keyframes: &[KeyframeCond],
     refs: &[RefBlock],
     vis_aug: f64,
+    ref_vis_aug_opt: Option<f64>,
     aud_aug: f64,
     seed: u64,
 ) -> (Vec<f32>, Vec<f32>) {
+    let ref_vis_aug = ref_vis_aug_opt.unwrap_or(vis_aug);
     let vis_seed = seed;
     let aud_seed = seed.wrapping_add(1);
     let mut cond_video_rows: Vec<f32> = Vec::new();
@@ -685,7 +821,7 @@ fn build_cond_rows(
         match blk {
             RefBlock::Image { latent, lh, lw } => {
                 let mut rows = patchify_video(latent, 1, *lh, *lw);
-                apply_cond_noise_aug(&mut rows, vis_aug, vis_seed);
+                apply_cond_noise_aug(&mut rows, ref_vis_aug, vis_seed);
                 cond_video_rows.extend_from_slice(&rows);
             }
             RefBlock::Audio { audio_latent, rt } => {
@@ -817,39 +953,61 @@ fn prepare_cut_media(
                 .max((orig_w as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
             let th = CANVAS_MULTIPLE
                 .max((orig_h as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+            let (vae_w, vae_h) = if req.ref_image_scale > 0.0 && req.ref_image_scale < 0.999 {
+                scale_previz_dims(tw, th, req.ref_image_scale)
+            } else {
+                (tw, th)
+            };
 
-            let key = (img_path.clone(), tw, th);
+            let key = (img_path.clone(), tw, th, vae_w, vae_h);
             let (latent, rgb) = if let Some(hit) = cache.ref_images.get(&key) {
                 hit.clone()
             } else {
                 let (rgb, rw, rh) = load_image_rgb_f32(img_path, Some(tw), Some(th), false)?;
+                let (vae_rgb_owned, vae_rw, vae_rh) = if (vae_w, vae_h) == (rw, rh) {
+                    (None, rw, rh)
+                } else {
+                    let (vrgb, vrw, vrh) = load_image_rgb_f32(img_path, Some(vae_w), Some(vae_h), false)?;
+                    (Some(vrgb), vrw, vrh)
+                };
+                let vae_rgb: &[f32] = vae_rgb_owned.as_deref().unwrap_or(&rgb);
                 let disk_key = req
                     .cond_cache_dir
                     .as_deref()
-                    .and_then(|_| cond_cache::media_latent_cache_key(video_vae_path, img_path, "refimg", rw, rh, 0).ok());
+                    .and_then(|_| {
+                        cond_cache::media_latent_cache_key(
+                            video_vae_path,
+                            img_path,
+                            "refimg",
+                            vae_rw,
+                            vae_rh,
+                            0,
+                        )
+                        .ok()
+                    });
                 let lat = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
                     if let Some((z, zt, zh, zw)) = cond_cache::load_media_latent_cache(dir, dk) {
-                        if (zt, zh, zw) == (1, rh / 16, rw / 16) {
+                        if (zt, zh, zw) == (1, vae_rh / 16, vae_rw / 16) {
                             z
                         } else if let Some(vv) = vvae {
-                            let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
-                            assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                            let (z, zt, zh, zw) = vv.encode_video(ctx, vae_rgb, 1, vae_rh, vae_rw);
+                            assert_eq!((zt, zh, zw), (1, vae_rh / 16, vae_rw / 16));
                             cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
                             z
                         } else {
                             Vec::new()
                         }
                     } else if let Some(vv) = vvae {
-                        let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
-                        assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                        let (z, zt, zh, zw) = vv.encode_video(ctx, vae_rgb, 1, vae_rh, vae_rw);
+                        assert_eq!((zt, zh, zw), (1, vae_rh / 16, vae_rw / 16));
                         cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
                         z
                     } else {
                         Vec::new()
                     }
                 } else if let Some(vv) = vvae {
-                    let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
-                    assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                    let (z, zt, zh, zw) = vv.encode_video(ctx, vae_rgb, 1, vae_rh, vae_rw);
+                    assert_eq!((zt, zh, zw), (1, vae_rh / 16, vae_rw / 16));
                     z
                 } else {
                     Vec::new()
@@ -876,8 +1034,8 @@ fn prepare_cut_media(
             if !latent.is_empty() {
                 refs.push(RefBlock::Image {
                     latent,
-                    lh: th / 16,
-                    lw: tw / 16,
+                    lh: vae_h / 16,
+                    lw: vae_w / 16,
                 });
             }
         }
@@ -1279,6 +1437,7 @@ fn prepare_cut_media(
         &keyframes,
         &refs,
         req.visual_cond_noise_aug,
+        req.ref_cond_noise_aug,
         req.audio_cond_noise_aug,
         req.seed,
     );
@@ -1514,6 +1673,7 @@ fn sample_cut_context_windows(
             &kf_w,
             &refs_w,
             req.visual_cond_noise_aug,
+            req.ref_cond_noise_aug,
             req.audio_cond_noise_aug,
             req.seed,
         );
@@ -1525,6 +1685,7 @@ fn sample_cut_context_windows(
             w.a_len,
             &kf_w,
             &refs_w,
+            req.ref_rope_t_gap,
         );
         let rope_pos = dit.build_rope_table_gpu(ctx, &layout_pos);
         let (layout_neg, rope_neg) = if refined_neg.is_some() {
@@ -1536,6 +1697,7 @@ fn sample_cut_context_windows(
                 w.a_len,
                 &[],
                 &[],
+                0.0,
             );
             let rn = dit.build_rope_table_gpu(ctx, &ln);
             (Some(ln), Some(rn))
@@ -1679,6 +1841,7 @@ fn sample_cut_context_windows(
             true,
             lock_audio,
             req.visual_cond_noise_aug,
+            req.ref_cond_noise_aug,
             req.audio_cond_noise_aug,
             &s_attn,
         );
@@ -1705,6 +1868,7 @@ fn sample_cut_context_windows(
                 true,
                 lock_audio,
                 req.visual_cond_noise_aug,
+                req.ref_cond_noise_aug,
                 req.audio_cond_noise_aug,
                 &s_attn,
             );
@@ -1781,6 +1945,7 @@ fn sample_cut_context_windows(
                                 &kf_aug,
                                 &wc.refs_w,
                                 req.visual_cond_noise_aug,
+                                req.ref_cond_noise_aug,
                                 req.audio_cond_noise_aug,
                                 req.seed,
                             );
@@ -1792,6 +1957,7 @@ fn sample_cut_context_windows(
                                 w.a_len,
                                 &kf_aug,
                                 &wc.refs_w,
+                                req.ref_rope_t_gap,
                             );
                             let or = dit.build_rope_table_gpu(ctx, &ol);
                             Some((ol, or, ocv, oca))
@@ -2190,6 +2356,7 @@ fn sample_cut(
         prep.audio_t,
         &prep.keyframes,
         &prep.refs,
+        req.ref_rope_t_gap,
     );
     let rope_pos = dit.build_rope_table_gpu(ctx, &layout_pos);
 
@@ -2205,6 +2372,7 @@ fn sample_cut(
             prep.audio_t,
             &[],
             &[],
+            0.0,
         );
         let rpn = dit.build_rope_table_gpu(ctx, &ln);
         (Some(rn), Some(ln), Some(rpn))
@@ -2450,6 +2618,7 @@ fn sample_cut(
             true,
             lock_audio,
             req.visual_cond_noise_aug,
+            req.ref_cond_noise_aug,
             req.audio_cond_noise_aug,
             &step_attn,
         );
@@ -2477,6 +2646,7 @@ fn sample_cut(
                 true,
                 lock_audio,
                 req.visual_cond_noise_aug,
+                req.ref_cond_noise_aug,
                 req.audio_cond_noise_aug,
                 &step_attn,
             );
@@ -2796,6 +2966,10 @@ pub fn run_cuts(
     if cuts.is_empty() {
         return Err("No cuts specified".to_string());
     }
+    for cut in cuts {
+        validate_cut(cut)?;
+        check_ref2va_visual_guard(models, loras, cut, cut.strict_ref_guard)?;
+    }
     let ctx = GpuContext::create(device);
     let total_vram_gib = ctx.total_vram as f64 / (1024.0 * 1024.0 * 1024.0);
     let mut ring = if total_vram_gib < 20.0 {
@@ -2804,7 +2978,7 @@ pub fn run_cuts(
         PinnedRingLoader::new_rtx5090_default()
     };
     let mut cache: Option<PersistentDitCache> = None;
-    run_cuts_with_cache(&ctx, &mut ring, &mut cache, models, loras, cuts, false)
+    run_cuts_with_cache_inner(&ctx, &mut ring, &mut cache, models, loras, cuts, false, true)
 }
 
 /// Full 3-phase pipeline that optionally keeps the LoRA-merged DiT resident across calls
@@ -2818,11 +2992,27 @@ pub fn run_cuts_with_cache(
     cuts: &[CutRequest],
     keep_resident: bool,
 ) -> Result<(), String> {
+    run_cuts_with_cache_inner(ctx, ring, dit_cache, models, loras, cuts, keep_resident, false)
+}
+
+fn run_cuts_with_cache_inner(
+    ctx: &GpuContext,
+    ring: &mut PinnedRingLoader,
+    dit_cache: &mut Option<PersistentDitCache>,
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    cuts: &[CutRequest],
+    keep_resident: bool,
+    prevalidated: bool,
+) -> Result<(), String> {
     if cuts.is_empty() {
         return Err("No cuts specified".to_string());
     }
-    for cut in cuts {
-        validate_cut(cut)?;
+    if !prevalidated {
+        for cut in cuts {
+            validate_cut(cut)?;
+            check_ref2va_visual_guard(models, loras, cut, cut.strict_ref_guard)?;
+        }
     }
     let t_total = Instant::now();
     println!(
@@ -2867,6 +3057,7 @@ pub fn run_cuts_with_cache(
                         &payload.keyframes,
                         &payload.refs,
                         cut.visual_cond_noise_aug,
+                        cut.ref_cond_noise_aug,
                         cut.audio_cond_noise_aug,
                         cut.seed,
                     );
@@ -3385,7 +3576,12 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
         base.visual_cond_noise_aug = 1.0;
         base.audio_cond_noise_aug = 1.0;
     }
+    if let Some(v) = get_f64(obj, "ref_cond_noise_aug") { base.ref_cond_noise_aug = Some(v); }
     if let Some(v) = get_str(obj, "ref_image_size") { base.ref_image_size = v; }
+    if let Some(v) = get_f64(obj, "ref_image_scale") { base.ref_image_scale = v as f32; }
+    if let Some(v) = get_f64(obj, "ref_rope_t_gap") { base.ref_rope_t_gap = v; }
+    if let Some(v) = get_bool(obj, "fl2va_mode") { base.is_fl2va_mode = v; }
+    if let Some(v) = get_bool(obj, "strict_ref_guard") { base.strict_ref_guard = v; }
     if let Some(v) = get_bool(obj, "use_sparse_attn") { base.use_sparse_attn = v; }
     if let Some(v) = get_f64(obj, "sparse_tau") { base.sparse_tau = v as f32; }
     if let Some(v) = get_usize(obj, "dense_head_blocks") { base.dense_head_blocks = v; }
@@ -3501,6 +3697,11 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
             c.visual_cond_noise_aug = 1.0;
             c.audio_cond_noise_aug = 1.0;
         }
+        if let Some(v) = get_f64(co, "ref_cond_noise_aug") { c.ref_cond_noise_aug = Some(v); }
+        if let Some(v) = get_f64(co, "ref_image_scale") { c.ref_image_scale = v as f32; }
+        if let Some(v) = get_f64(co, "ref_rope_t_gap") { c.ref_rope_t_gap = v; }
+        if let Some(v) = get_bool(co, "fl2va_mode") { c.is_fl2va_mode = v; }
+        if let Some(v) = get_bool(co, "strict_ref_guard") { c.strict_ref_guard = v; }
         if let Some(v) = co.get("seed").and_then(|x| x.as_i64()) { c.seed = v as u64; }
         c.ref_images = shared_ref_images.clone();
         c.ref_images.extend(get_str_arr(co, "ref_images"));
@@ -3679,5 +3880,130 @@ mod tests {
         assert!(req.pv_skip_log2 <= -100.0);
         assert!((req.previz_scale - 0.5).abs() < 1e-6);
         assert!(req.video_vae_int8);
+        assert_eq!(req.ref_cond_noise_aug, None);
+        assert!((req.ref_image_scale - 1.0).abs() < 1e-6);
+        assert_eq!(req.ref_rope_t_gap, 0.0);
+    }
+
+    #[test]
+    fn ref2va_guard_warns_or_errors_on_zero_visual_anchors_even_with_silence() {
+        let mut models = ModelPaths::default();
+        models.dit_path = "minimax_h3_ref2va_pruned_w6a8.safetensors".to_string();
+        let turbo = vec![LoraSpec {
+            path: DEFAULT_TURBO_LORA_FILENAME.to_string(),
+            strength: 1.0,
+            mode: LoraMode::ComfyMerge,
+        }];
+        let mut req = CutRequest::default();
+        req.silence = true;
+
+        // Ref2VA + turbo + refs=0 + first_key=None + silence=true -> Ok (warn) in non-strict, Err in strict
+        assert!(check_ref2va_visual_guard(&models, &turbo, &req, false).is_ok());
+        assert!(check_ref2va_visual_guard(&models, &turbo, &req, true).is_err());
+
+        // Adding a visual keyframe satisfies Ref2VA guard even in strict mode
+        req.first_key = Some("s.png".to_string());
+        assert!(check_ref2va_visual_guard(&models, &turbo, &req, true).is_ok());
+
+        // Switching to FL2VA (without ref2v_turbo LoRA) with 0 refs passes strict mode
+        req.first_key = None;
+        models.dit_path = "minimax_h3_fl2va_pruned_w6a8.safetensors".to_string();
+        assert!(check_ref2va_visual_guard(&models, &[], &req, true).is_ok());
+
+        // FL2VA + ref2v_turbo LoRA or visual refs warns in non-strict and fails in strict
+        assert!(check_ref2va_visual_guard(&models, &turbo, &req, false).is_ok());
+        assert!(check_ref2va_visual_guard(&models, &turbo, &req, true).is_err());
+        req.ref_images.push("char.png".to_string());
+        assert!(check_ref2va_visual_guard(&models, &[], &req, false).is_ok());
+        assert!(check_ref2va_visual_guard(&models, &[], &req, true).is_err());
+    }
+
+    #[test]
+    fn ref_cond_noise_aug_decoupled_from_keyframes_and_previz() {
+        let lh = 4usize;
+        let lw = 4usize;
+        let frame_elems = 24 * 1 * lh * lw;
+        let kf_rows_len = (lh / 2) * (lw / 2) * 96;
+        let ref_img_rows_len = (lh / 2) * (lw / 2) * 96;
+        let ref_vid_rows_len = 2 * (lh / 2) * (lw / 2) * 96;
+
+        let keyframes = vec![KeyframeCond {
+            resolved_frame_index: 0,
+            video_latent: Some((vec![0.5f32; frame_elems], 1, lh, lw)),
+            audio_latent: None,
+        }];
+        let refs = vec![
+            RefBlock::Image {
+                latent: vec![0.25f32; frame_elems],
+                lh,
+                lw,
+            },
+            RefBlock::VideoAudio {
+                latent: vec![0.75f32; 2 * frame_elems],
+                vt: 2,
+                lh,
+                lw,
+                audio_latent: None,
+                rt: 0,
+            },
+        ];
+
+        let (base_v, base_a) = build_cond_rows(&keyframes, &refs, 0.999, None, 1.0, 3101);
+        let (same_v, same_a) = build_cond_rows(&keyframes, &refs, 0.999, Some(0.999), 1.0, 3101);
+        assert_eq!(base_v, same_v);
+        assert_eq!(base_a, same_a);
+
+        let (decoupled_v, _) = build_cond_rows(&keyframes, &refs, 0.999, Some(0.90), 1.0, 3101);
+        assert_eq!(base_v.len(), kf_rows_len + ref_img_rows_len + ref_vid_rows_len);
+        assert_eq!(decoupled_v.len(), base_v.len());
+
+        // KeyframeCond slice is bit-identical to 0.999
+        assert_eq!(
+            &decoupled_v[0..kf_rows_len],
+            &base_v[0..kf_rows_len]
+        );
+        // RefBlock::Image slice changed under 0.90
+        assert_ne!(
+            &decoupled_v[kf_rows_len..kf_rows_len + ref_img_rows_len],
+            &base_v[kf_rows_len..kf_rows_len + ref_img_rows_len]
+        );
+        // RefBlock::VideoAudio (previz) slice is bit-identical to 0.999
+        assert_eq!(
+            &decoupled_v[kf_rows_len + ref_img_rows_len..],
+            &base_v[kf_rows_len + ref_img_rows_len..]
+        );
+    }
+
+    #[test]
+    fn validate_cut_checks_ref_tuning_ranges() {
+        let mut req = CutRequest::default();
+        assert!(validate_cut(&req).is_ok());
+
+        req.ref_image_scale = 0.24;
+        assert!(validate_cut(&req).is_err());
+        req.ref_image_scale = 1.01;
+        assert!(validate_cut(&req).is_err());
+        req.ref_image_scale = f32::NAN;
+        assert!(validate_cut(&req).is_err());
+        req.ref_image_scale = 0.5;
+        assert!(validate_cut(&req).is_ok());
+
+        req.ref_cond_noise_aug = Some(-0.01);
+        assert!(validate_cut(&req).is_err());
+        req.ref_cond_noise_aug = Some(1.01);
+        assert!(validate_cut(&req).is_err());
+        req.ref_cond_noise_aug = Some(f64::NAN);
+        assert!(validate_cut(&req).is_err());
+        req.ref_cond_noise_aug = Some(0.92);
+        assert!(validate_cut(&req).is_ok());
+
+        req.ref_rope_t_gap = -1.0;
+        assert!(validate_cut(&req).is_err());
+        req.ref_rope_t_gap = 64.1;
+        assert!(validate_cut(&req).is_err());
+        req.ref_rope_t_gap = f64::NAN;
+        assert!(validate_cut(&req).is_err());
+        req.ref_rope_t_gap = 4.0;
+        assert!(validate_cut(&req).is_ok());
     }
 }

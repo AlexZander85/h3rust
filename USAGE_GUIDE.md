@@ -169,6 +169,7 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 | `--ref-video-audio` | `<1-based-idx>:<path>` | なし（複数可） | 指定番号（1 始まり）の `--ref-video` に対応する音声トラック |
 | `--ref-image` | `<path>` | なし（最大 9 枚・複数可） | 参照画像（キャラ全身・顔アップ・背景部屋等。プロンプトで `<Picture 1>..` として参照） |
 | `--ref-image-size` | `match \| max` | `match` | 参照画像リサイズ方針（`match`＝出力面積に縮小合わせ、`max`＝短辺 2048px 上限・高精細だがトークン増） |
+| `--ref-image-scale` | `<f32>` | `1.0` | `--ref-image` の Video VAE エンコード空間倍率（`0.25..=1.0`、既定 `1.0`＝変更なし）。Qwen3-VL の視覚入力は元の解像度を維持したまま、DiT 側の `RefImage` トークン数のみを削減（例：`0.5` で 1/4 トークン化）して参照過支配や色移りを緩和 |
 | `--first-key` | `<path>` | なし | フレーム 0 の開始キーフレーム（`AddGuide`、参照画像とは別枠） |
 | `--last-key` | `<path>` | なし | 最終フレームの終了キーフレーム（`AddGuide`） |
 | `--guide-key` | `<frame_idx>:<path>` | なし（複数可） | 任意フレーム位置のキーフレーム固定（`MiniMaxH3AddGuide` 互換。負数は末尾からの指定、例 `-1:end.png`） |
@@ -179,6 +180,9 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 | `--ref-audio` | `<path>` | なし（最大 3 本・複数可） | 独立参照音声（声質参照など） |
 | `--silence` | フラグ | OFF | 無音をフレーム 0 へ固定（台詞なしカットで口を閉じたまま維持） |
 | `--fl2va-mode` | フラグ | OFF | 参照アイテムなし時に `--first-key`/`--last-key` を FL2VA の `<Picture>` 視覚入力としても Qwen へ渡す |
+| `--strict-ref-guard` | フラグ | OFF（`H3_STRICT_REF_GUARD=1` で ON） | `ref2va` モデル（特に `ref2v_turbo` LoRA 併用）を視覚参照ゼロ・キーフレームゼロの純 T2V で起動した場合、または `fl2va` と参照画像/`ref2v_turbo` を混在させた場合に GPU 初期化・モデル読込前にエラー終了（既定は `stderr` へ `[WARN]` 警告出力） |
+
+> **注意（`ref2va` での `refs=0` 実行について）：** `ref2va` チェックポイント＋`ref2v_turbo` LoRA を視覚参照（`--ref-image` / `--ref-video`）もキーフレーム（`--first-key` / `--last-key` / `--guide-key` / `--guide-video`）も無しで実行すると、学習分布外（OOD）となり画面上端の帯・格子ノイズや縦筋が出やすくなります（`--silence` 等の音声条件のみでは防げません）。純 T2V では `--model fl2va` を使うか、`--first-key` / `--ref-image` を指定してください。自動化パイプラインでは `--strict-ref-guard` または `H3_STRICT_REF_GUARD=1` の有効化を推奨します。
 
 ### 5-4. サンプリングスケジュール・ノイズ
 
@@ -195,7 +199,9 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 | `--shift-audio` | `<f64>` | `3.0` | 音声フローシフト（`ModelSamplingAV`） |
 | `--denoise` | `<f64>` | `1.0` | デノイズ強度（`0.0..1.0`） |
 | `--visual-cond-noise-aug` | `<f64>` | `0.999` | 映像条件ノイズ付加レベル（ComfyUI `VISUAL_COND_TIMESTEP` 準拠、`1.0` で無効） |
+| `--ref-cond-noise-aug` | `<f64>` | 未指定（`--visual-cond-noise-aug` を継承） | `--ref-image` 専用の条件ノイズ付加レベル（`0.0..=1.0`）。`--first-key`（`CondVideo`）や `--ref-video` プリビズ（`RefVideo`）を `0.999` で鮮明に保ったまま、参照画像のコピー過多や色移りだけを緩和したい場合に `0.92〜0.96` 等を指定 |
 | `--audio-cond-noise-aug` | `<f64>` | `1.0` | 音声条件ノイズ付加レベル（ComfyUI `AUDIO_COND_TIMESTEP` 準拠、`1.0` で無効） |
+| `--ref-rope-t-gap` | `<f64>` | `0.0` | 実験的フラグ：参照ブロックとターゲット映像/音声・キーフレーム間の時間 RoPE 追加ギャップ（`0.0..=64.0`、既定 `0.0`＝完全互換）。中央配置の `--ref-image` がフレーム 0 中央へ空間コピーされる現象の緩和検証用（例：`2.0` / `4.0`） |
 | `--no-cond-noise-aug` | フラグ | OFF | 映像・音声ともに条件ノイズ付加を無効化（両方 `1.0`） |
 | `--seed` | `<u64>` | `42` | 乱数シード |
 | `--torch-rng` | フラグ | **ON（既定）** | ComfyUI / PyTorch CPU `MT19937` 完全互換の初期ノイズ RNG を使用 |
@@ -298,7 +304,7 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 - `previz_scale`: プリビズの空間解像度倍率（既定 `0.5`、`--previz-scale` 相当）
 - `video_vae_int8`: `true`（既定）で Phase 3 Video VAE デコーダを融合 W8A8 CUTLASS INT8 実行（`false` で厳密 FP16）
 - `guide_keys`: `[frame_idx, path]`（または `[path, frame_idx]`）の配列
-- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`
+- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `ref_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `ref_image_scale`, `ref_rope_t_gap`, `fl2va_mode`, `strict_ref_guard`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`（ルート既定値としても指定可能）
 
 ---
 
@@ -420,6 +426,7 @@ finally:
 | `H3_MODELS_DIR` | `D:\h3_models` | モデル格納ルートを明示指定（未指定時は `h3rust.exe` 隣の `.\models\` を自動検出し、無ければ従来の ComfyUI 既定パスへフォールバック） |
 | `H3_TOKENIZER_DIR` | `D:\h3_models\tokenizer` | Qwen Tokenizer（`vocab.json` / `merges.txt`）を明示指定（未指定時は `.\models\tokenizer\` を自動検出） |
 | `H3_COND_CACHE_DIR` | `D:\work\h3_cond_cache` | `--cond-cache-dir` の既定値として自動使用 |
+| `H3_STRICT_REF_GUARD` | `1` | `--strict-ref-guard` を既定 ON にする（`ref2va` の `refs=0` 純 T2V 実行や `fl2va` 混在をモデル読込前にエラー終了） |
 | `H3_OFFLOAD_LAYERS` | `22` / `0` | DiT のピン留めホスト RAM オフロード層数を強制指定（`--offload-layers` が優先） |
 | `H3_QWEN_OFFLOAD_LAYERS` | `20` / `0` | Qwen3-VL-32B のピン留めホスト RAM オフロード層数を強制指定（未指定時は 16 GiB GPU で自動計算、24/32 GiB GPU は `0`） |
 | `H3_FORCE_SPLIT_QKV` | `1` | 通常長（`S <= 48000`）でも 4 ヘッド分割 QKV パスを強制（デバッグ・検証用） |

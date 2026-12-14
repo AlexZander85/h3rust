@@ -236,6 +236,10 @@ pub fn prepared_cut_cache_key(models: &ModelPaths, req: &CutRequest) -> Result<S
     h.update_u64(req.frames as u64);
     h.update_u64(req.fps as u64);
     h.update_str(&req.ref_image_size);
+    if (req.ref_image_scale - 1.0).abs() > 1e-4 {
+        h.update_str("ref_image_scale");
+        h.update_u64((req.ref_image_scale * 10000.0).round() as u64);
+    }
     if (req.previz_scale - 1.0).abs() > 1e-4 {
         h.update_str("previz_scale");
         h.update_u64((req.previz_scale * 10000.0).round() as u64);
@@ -672,5 +676,52 @@ mod tests {
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn cond_cache_key_unchanged_at_default_ref_image_scale() {
+        let models = ModelPaths {
+            dit_path: "ref2va.safetensors".to_string(),
+            qwen_path: "nonexistent_qwen.safetensors".to_string(),
+            video_vae_path: "nonexistent_vvae.safetensors".to_string(),
+            audio_vae_path: "nonexistent_avae.safetensors".to_string(),
+            tokenizer_dir: "tok_dir".to_string(),
+        };
+        let mut req = CutRequest::default();
+        req.prompt = "test prompt".to_string();
+        req.ref_image_scale = 1.0;
+
+        // Recompute exact pre-PR SHA-256 baseline (without ref_image_scale field)
+        let mut h = Sha256::new();
+        h.update_str("H3PC_V2");
+        hash_model_stat(&mut h, &models.qwen_path);
+        hash_model_stat(&mut h, &models.video_vae_path);
+        hash_model_stat(&mut h, &models.audio_vae_path);
+        h.update_str(&models.tokenizer_dir);
+        h.update_str(&req.prompt);
+        h.update_u64((req.cfg > 1.001) as u64);
+        h.update_u64(req.width as u64);
+        h.update_u64(req.height as u64);
+        h.update_u64(req.frames as u64);
+        h.update_u64(req.fps as u64);
+        h.update_str(&req.ref_image_size);
+        if (req.previz_scale - 1.0).abs() > 1e-4 {
+            h.update_str("previz_scale");
+            h.update_u64((req.previz_scale * 10000.0).round() as u64);
+        }
+        h.update_u64(req.is_fl2va_mode as u64);
+        h.update_u64(req.silence as u64);
+        // Empty ref_images, ref_videos, ref_video_audios, ref_audios, first/last/guide_keys, dialogue/lock_audio
+        for _ in 0..9 {
+            h.update_u64(0);
+        }
+        let expected_legacy = h.finalize_hex();
+
+        let key_default = prepared_cut_cache_key(&models, &req).unwrap();
+        assert_eq!(key_default, expected_legacy);
+
+        req.ref_image_scale = 0.5;
+        let key_scaled = prepared_cut_cache_key(&models, &req).unwrap();
+        assert_ne!(key_scaled, key_default);
     }
 }

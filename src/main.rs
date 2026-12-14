@@ -429,7 +429,7 @@ fn cmd_test_dit(
 
     let vlat = read_f32_bin(vlat_bin);
     let alat = read_f32_bin(alat_bin);
-    let layout = dit::PackedLayout::build(text_len, zt, lh, lw, at, &[], &[]);
+    let layout = dit::PackedLayout::build(text_len, zt, lh, lw, at, &[], &[], 0.0);
     let rope_gpu = model.build_rope_table_gpu(&ctx, &layout);
     let tags = vec![1i32; text_len];
 
@@ -454,6 +454,7 @@ fn cmd_test_dit(
         false,
         false,
         dit::VISUAL_COND_TIMESTEP,
+        None,
         dit::AUDIO_COND_TIMESTEP,
         &dit::DitAttentionMode::ExactBf16,
     );
@@ -827,6 +828,7 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --ref-video-audio <idx:path>      Optional soundtrack for 1-based ref-video index
   --ref-image <path>                Repeatable reference image (up to 9: character, face, room, start key)
   --ref-image-size <match|max>      Reference image sizing policy (default: match)
+  --ref-image-scale <f32>           Spatial scale for --ref-image Video-VAE encoding (default: 1.0; 0.25..=1.0; Qwen keeps full res)
   --first-key <path>                Start keyframe anchored at frame 0 (separate from ref-images)
   --last-key <path>                 Optional end keyframe anchored at last frame
   --guide-key <frame_idx:path>      Repeatable arbitrary AddGuide keyframe (negative resolves from end)
@@ -844,6 +846,7 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --ref-audio <path>                Repeatable standalone reference audio (up to 3)
   --silence                         Anchor digital silence at frame 0 (non-dialogue cut, mouth stays closed)
   --fl2va-mode                      Treat first/last keyframes as FL2VA <Picture> vision inputs
+  --strict-ref-guard                Fail fast before GPU/model load on Ref2VA with 0 visual anchors or FL2VA/Ref2VA mismatch (also H3_STRICT_REF_GUARD=1)
   --preset <express3|turbo4|turbo8> Schedule preset (default: express3 = ManualSigmas 1.0,0.96,0.706,0 + euler)
   --express3                        Shortcut for Express 3-step (ManualSigmas 1.0,0.96,0.706,0.0 + euler)
   --sigmas <list>                   Custom ManualSigmas (e.g. "1.0,0.96,0.706,0.0")
@@ -855,7 +858,9 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --shift-audio <f64>               Audio flow shift (default: 3.0)
   --no-cond-noise-aug               Disable condition noise augmentation (sets visual/audio aug=1.0)
   --visual-cond-noise-aug <f64>     Visual condition noise aug level (default: 0.999)
+  --ref-cond-noise-aug <f64>        Noise aug level specifically for --ref-image (default: inherit --visual-cond-noise-aug; 0.0..=1.0)
   --audio-cond-noise-aug <f64>      Audio condition noise aug level (default: 1.0)
+  --ref-rope-t-gap <f64>            Experimental extra temporal RoPE gap after Ref blocks (default: 0.0; 0.0..=64.0)
   --seed <u64>                      Random seed (default: 42)
   --attn <fp8-hq|fp8|sparse|exact>  Attention kernel (default: fp8-hq = 100% Dense FP8++ early + BF16 final; fp8 = all-step Dense FP8++)
   --sparse-tau <f32>                Block-sparse tau (default: 0.0 = 100% Dense; e.g. 0.75–1.2 for sparse acceleration)
@@ -986,6 +991,10 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
             }
             "--ref-image" => req.ref_images.push(next(&mut i, flag)?),
             "--ref-image-size" => req.ref_image_size = next(&mut i, flag)?,
+            "--ref-image-scale" => {
+                let s = next(&mut i, flag)?;
+                req.ref_image_scale = s.parse().map_err(|_| format!("invalid --ref-image-scale '{}'", s))?;
+            }
             "--first-key" => req.first_key = Some(next(&mut i, flag)?),
             "--last-key" => req.last_key = Some(next(&mut i, flag)?),
             "--guide-key" => {
@@ -1039,6 +1048,8 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
             "--ref-audio" => req.ref_audios.push(next(&mut i, flag)?),
             "--silence" => req.silence = true,
             "--fl2va-mode" => req.is_fl2va_mode = true,
+            "--strict-ref-guard" => req.strict_ref_guard = true,
+            "--no-strict-ref-guard" => req.strict_ref_guard = false,
             "--preset" => {
                 let p = next(&mut i, flag)?;
                 req.apply_preset(&p)?;
@@ -1088,9 +1099,20 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
                 let s = next(&mut i, flag)?;
                 req.visual_cond_noise_aug = s.parse().map_err(|_| format!("invalid --visual-cond-noise-aug '{}'", s))?;
             }
+            "--ref-cond-noise-aug" => {
+                let s = next(&mut i, flag)?;
+                req.ref_cond_noise_aug = Some(
+                    s.parse()
+                        .map_err(|_| format!("invalid --ref-cond-noise-aug '{}'", s))?,
+                );
+            }
             "--audio-cond-noise-aug" => {
                 let s = next(&mut i, flag)?;
                 req.audio_cond_noise_aug = s.parse().map_err(|_| format!("invalid --audio-cond-noise-aug '{}'", s))?;
+            }
+            "--ref-rope-t-gap" => {
+                let s = next(&mut i, flag)?;
+                req.ref_rope_t_gap = s.parse().map_err(|_| format!("invalid --ref-rope-t-gap '{}'", s))?;
             }
             "--denoise" => {
                 let s = next(&mut i, flag)?;
@@ -1726,5 +1748,33 @@ fn main() {
             eprintln!("Unknown command '{}'", other);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_generate_args_parses_ref_guard_and_ref_tuning_flags() {
+        let args: Vec<String> = [
+            "--prompt",
+            "hello",
+            "--strict-ref-guard",
+            "--ref-cond-noise-aug",
+            "0.92",
+            "--ref-image-scale",
+            "0.5",
+            "--ref-rope-t-gap",
+            "4.0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_generate_args(&args).unwrap();
+        assert!(parsed.req.strict_ref_guard);
+        assert_eq!(parsed.req.ref_cond_noise_aug, Some(0.92));
+        assert!((parsed.req.ref_image_scale - 0.5).abs() < 1e-6);
+        assert!((parsed.req.ref_rope_t_gap - 4.0).abs() < 1e-12);
     }
 }

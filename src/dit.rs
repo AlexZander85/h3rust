@@ -58,12 +58,13 @@ pub struct LoraSpec {
     pub mode: LoraMode,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
     Text,
     CondVideo,
     CondAudio,
     RefImage,
+    RefVideo,
     RefAudio,
     Audio,
     Video,
@@ -182,6 +183,7 @@ impl PackedLayout {
         audio_t: usize,
         keyframes: &[KeyframeCond],
         refs: &[RefBlock],
+        ref_rope_t_gap: f64,
     ) -> Self {
         let (frame, w_grid) = frame_grid(lat_h, lat_w);
         let frame_rows = frame.len();
@@ -214,6 +216,9 @@ impl PackedLayout {
                     vspan.max(*rt as f64)
                 }
             };
+        }
+        if !refs.is_empty() && ref_rope_t_gap > 0.0 {
+            cursor += ref_rope_t_gap;
         }
 
         // FL2VA keyframes (always-keep protected = -2!)
@@ -294,7 +299,7 @@ impl PackedLayout {
                         segments.push(SegmentSpan {
                             start: row,
                             stop: row + n,
-                            kind: SegmentKind::RefImage,
+                            kind: SegmentKind::RefVideo,
                         });
                         push_video_grid(&mut pos, *vt, &rf, rcur);
                         // Treat as time-aligned Previz only if it spans the target clip (vt >= 8 and vt + 4 >= latent_t);
@@ -2369,6 +2374,7 @@ impl MiniMaxH3Dit {
         apply_audio_carry_scale: bool,
         lock_audio: bool,
         visual_cond_noise_aug: f64,
+        ref_cond_noise_aug: Option<f64>,
         audio_cond_noise_aug: f64,
         attn_mode: &DitAttentionMode,
     ) -> (Vec<f32>, Vec<f32>) {
@@ -2524,7 +2530,7 @@ impl MiniMaxH3Dit {
                         "pack text",
                     );
                 }
-                SegmentKind::CondVideo | SegmentKind::RefImage | SegmentKind::Video => {
+                SegmentKind::CondVideo | SegmentKind::RefImage | SegmentKind::RefVideo | SegmentKind::Video => {
                     cuda_check(
                         unsafe {
                             ffi::h3_cuda_memcpy_d2d_async(
@@ -2562,20 +2568,16 @@ impl MiniMaxH3Dit {
         let t_a = 1.0 - sigma_a;
         let t_a_target = if lock_audio { AUDIO_COND_TIMESTEP } else { t_a };
         let t_cond_v = t_v.max(visual_cond_noise_aug);
+        let t_ref_v = t_v.max(ref_cond_noise_aug.unwrap_or(visual_cond_noise_aug));
         let t_cond_a = t_a.max(audio_cond_noise_aug);
 
         let seg_t_val = |k: &SegmentKind| -> f64 {
-            match k {
-                SegmentKind::Text | SegmentKind::Video => t_v,
-                SegmentKind::Audio => t_a_target,
-                SegmentKind::CondVideo | SegmentKind::RefImage => t_cond_v,
-                SegmentKind::CondAudio | SegmentKind::RefAudio => t_cond_a,
-            }
+            segment_timestep(k, t_v, t_a_target, t_cond_v, t_ref_v, t_cond_a)
         };
         let seg_tag = |k: &SegmentKind| -> usize {
             match k {
                 SegmentKind::Text => 1,
-                SegmentKind::Video | SegmentKind::CondVideo | SegmentKind::RefImage => 0,
+                SegmentKind::Video | SegmentKind::CondVideo | SegmentKind::RefImage | SegmentKind::RefVideo => 0,
                 SegmentKind::Audio | SegmentKind::CondAudio | SegmentKind::RefAudio => 2,
             }
         };
@@ -4258,6 +4260,26 @@ fn fwht256_inplace(x: &mut [f32]) {
     }
 }
 
+/// Map a packed sequence segment kind to its flow-matching timestep value.
+/// `SegmentKind::RefVideo` stays bound to `t_cond_v` (same as `CondVideo`), while
+/// `SegmentKind::RefImage` uses the optionally decoupled `t_ref_v`.
+pub fn segment_timestep(
+    kind: &SegmentKind,
+    t_v: f64,
+    t_a_target: f64,
+    t_cond_v: f64,
+    t_ref_v: f64,
+    t_cond_a: f64,
+) -> f64 {
+    match kind {
+        SegmentKind::Text | SegmentKind::Video => t_v,
+        SegmentKind::Audio => t_a_target,
+        SegmentKind::CondVideo | SegmentKind::RefVideo => t_cond_v,
+        SegmentKind::RefImage => t_ref_v,
+        SegmentKind::CondAudio | SegmentKind::RefAudio => t_cond_a,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4301,5 +4323,125 @@ mod tests {
             "W4A8-ConvRot"
         );
         assert_eq!(DitWeightFormat::TelaNvfp4 { svd_rank: 32 }.label(), "tela-NVFP4");
+    }
+
+    #[test]
+    fn packed_layout_ref_rope_t_gap_default_zero_is_bit_identical() {
+        let text_len = 16usize;
+        let latent_t = 4usize;
+        let lat_h = 4usize;
+        let lat_w = 4usize;
+        let audio_t = 3usize;
+        let kf = vec![KeyframeCond {
+            resolved_frame_index: 0,
+            video_latent: Some((vec![0.0; 24 * 1 * lat_h * lat_w], 1, lat_h, lat_w)),
+            audio_latent: None,
+        }];
+        let refs = vec![RefBlock::Image {
+            latent: vec![0.0; 24 * 1 * lat_h * lat_w],
+            lh: lat_h,
+            lw: lat_w,
+        }];
+
+        let base = PackedLayout::build(text_len, latent_t, lat_h, lat_w, audio_t, &kf, &refs, 0.0);
+        let gapped = PackedLayout::build(text_len, latent_t, lat_h, lat_w, audio_t, &kf, &refs, 4.0);
+
+        assert_eq!(base.seq_len, gapped.seq_len);
+        assert_eq!(base.segments.len(), gapped.segments.len());
+        assert_eq!(base.block_time_meta, gapped.block_time_meta);
+
+        // At default gap = 0.0, cursor = text_len + 1.0 (exact upstream formula)
+        let ref_span = base
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::RefImage)
+            .expect("RefImage segment");
+        let kf_span = base
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::CondVideo)
+            .expect("CondVideo segment");
+        let aud_span = base
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::Audio)
+            .expect("Audio segment");
+        let vid_span = base
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::Video)
+            .expect("Video segment");
+
+        assert_eq!(base.position_ids[ref_span.start][0].to_bits(), (text_len as f64).to_bits());
+        assert_eq!(base.position_ids[kf_span.start][0].to_bits(), (text_len as f64 + 1.0).to_bits());
+        assert_eq!(base.position_ids[aud_span.start][0].to_bits(), (text_len as f64 + 1.0).to_bits());
+        assert_eq!(base.position_ids[vid_span.start][0].to_bits(), (text_len as f64 + 1.0).to_bits());
+
+        // At gap = 4.0, Text & RefImage stay bit-identical at original t, while CondVideo/Audio/Video shift by +4.0
+        for r in 0..text_len {
+            assert_eq!(gapped.position_ids[r], base.position_ids[r]);
+        }
+        for r in ref_span.start..ref_span.stop {
+            assert_eq!(gapped.position_ids[r][0].to_bits(), base.position_ids[r][0].to_bits());
+            assert_eq!(gapped.position_ids[r][1].to_bits(), base.position_ids[r][1].to_bits());
+            assert_eq!(gapped.position_ids[r][2].to_bits(), base.position_ids[r][2].to_bits());
+        }
+        for span in [kf_span, aud_span, vid_span] {
+            for r in span.start..span.stop {
+                assert_eq!(
+                    gapped.position_ids[r][0].to_bits(),
+                    (base.position_ids[r][0] + 4.0).to_bits()
+                );
+                assert_eq!(gapped.position_ids[r][1].to_bits(), base.position_ids[r][1].to_bits());
+                assert_eq!(gapped.position_ids[r][2].to_bits(), base.position_ids[r][2].to_bits());
+            }
+        }
+
+        // With empty refs, ref_rope_t_gap must have zero effect
+        let no_ref_0 = PackedLayout::build(text_len, latent_t, lat_h, lat_w, audio_t, &kf, &[], 0.0);
+        let no_ref_4 = PackedLayout::build(text_len, latent_t, lat_h, lat_w, audio_t, &kf, &[], 4.0);
+        assert_eq!(no_ref_0.position_ids, no_ref_4.position_ids);
+    }
+
+    #[test]
+    fn ref_video_segment_kind_maps_to_t_cond_v_while_ref_image_uses_t_ref_v() {
+        let refs = vec![
+            RefBlock::Image {
+                latent: vec![0.0; 24 * 1 * 4 * 4],
+                lh: 4,
+                lw: 4,
+            },
+            RefBlock::VideoAudio {
+                latent: vec![0.0; 24 * 2 * 4 * 4],
+                vt: 2,
+                lh: 4,
+                lw: 4,
+                audio_latent: None,
+                rt: 0,
+            },
+        ];
+        let layout = PackedLayout::build(8, 4, 4, 4, 2, &[], &refs, 0.0);
+        assert!(layout.segments.iter().any(|s| s.kind == SegmentKind::RefImage));
+        assert!(layout.segments.iter().any(|s| s.kind == SegmentKind::RefVideo));
+
+        let t_v: f64 = 0.25;
+        let t_a: f64 = 0.50;
+        let t_cond_v = t_v.max(0.999);
+        let t_ref_v = t_v.max(0.90);
+        let t_cond_a: f64 = 1.0;
+
+        assert_eq!(
+            segment_timestep(&SegmentKind::CondVideo, t_v, t_a, t_cond_v, t_ref_v, t_cond_a),
+            t_cond_v
+        );
+        assert_eq!(
+            segment_timestep(&SegmentKind::RefVideo, t_v, t_a, t_cond_v, t_ref_v, t_cond_a),
+            t_cond_v
+        );
+        assert_eq!(
+            segment_timestep(&SegmentKind::RefImage, t_v, t_a, t_cond_v, t_ref_v, t_cond_a),
+            t_ref_v
+        );
+        assert_ne!(t_ref_v, t_cond_v);
     }
 }
