@@ -683,3 +683,686 @@ impl Drop for DualFfmpegPipe {
         }
     }
 }
+
+/// Configuration for native QC contact-sheet composition directly from decoded VAE RGB frames.
+#[derive(Clone, Debug)]
+pub struct QcSheetConfig {
+    pub cols: usize,
+    pub rows: usize,
+    /// Width of each tile in pixels (0 = auto: `min(src_w, 480)`).
+    pub tile_width: usize,
+    /// Stamp `f<idx> <sec>s` 5x7 bitmap badge in the top-left corner of each tile.
+    pub draw_labels: bool,
+}
+
+impl Default for QcSheetConfig {
+    fn default() -> Self {
+        Self {
+            cols: 4,
+            rows: 2,
+            tile_width: 0,
+            draw_labels: true,
+        }
+    }
+}
+
+/// Parse `<cols>x<rows>` (case-insensitive, e.g. `"4x2"` or `"3X3"`).
+/// Enforces `1 <= cols <= 12`, `1 <= rows <= 12`, and `cols * rows <= 64`.
+pub fn parse_qc_grid(s: &str) -> Result<(usize, usize), String> {
+    let trimmed = s.trim();
+    let mut parts = trimmed.split(['x', 'X']);
+    let cols_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid --qc-grid '{}' (expected <cols>x<rows>, e.g. 4x2)", s))?;
+    let rows_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid --qc-grid '{}' (expected <cols>x<rows>, e.g. 4x2)", s))?;
+    if parts.next().is_some() || cols_str.is_empty() || rows_str.is_empty() {
+        return Err(format!(
+            "invalid --qc-grid '{}' (expected <cols>x<rows>, e.g. 4x2)",
+            s
+        ));
+    }
+    let cols: usize = cols_str
+        .parse()
+        .map_err(|_| format!("invalid cols in --qc-grid '{}'", s))?;
+    let rows: usize = rows_str
+        .parse()
+        .map_err(|_| format!("invalid rows in --qc-grid '{}'", s))?;
+    if !(1..=12).contains(&cols) || !(1..=12).contains(&rows) || cols * rows > 64 {
+        return Err(format!(
+            "invalid --qc-grid '{}' (cols and rows must be 1..=12 and cols*rows <= 64)",
+            s
+        ));
+    }
+    Ok((cols, rows))
+}
+
+/// Uniformly pick up to `count` frame indices in `[0, total_frames - 1]`.
+/// When `total_frames >= count >= 2`, guarantees `idx[0] == 0`, `idx[count - 1] == total_frames - 1`,
+/// and strictly monotonic spacing. When `total_frames < count`, returns `0..total_frames` without duplicates.
+pub fn select_qc_frame_indices(total_frames: usize, count: usize) -> Vec<usize> {
+    if total_frames == 0 || count == 0 {
+        return Vec::new();
+    }
+    if count == 1 || total_frames == 1 {
+        return vec![0];
+    }
+    if total_frames < count {
+        return (0..total_frames).collect();
+    }
+    let denom = count - 1;
+    let last = total_frames - 1;
+    (0..count)
+        .map(|i| (i * last + denom / 2) / denom)
+        .collect()
+}
+
+/// 5x7 monochrome bitmap glyphs (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'f' => [0b00110, 0b01001, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000],
+        's' => [0b00000, 0b00000, 0b01110, 0b10000, 0b01110, 0b00001, 0b11110],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        _ => [0b00000; 7],
+    }
+}
+
+fn draw_qc_tile_label(
+    rgb: &mut [u8],
+    grid_w: usize,
+    tile_x0: usize,
+    tile_y0: usize,
+    tile_w: usize,
+    tile_h: usize,
+    label: &str,
+) {
+    let chars: Vec<char> = label.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let scale = if tile_w >= 400 { 2usize } else { 1usize };
+    let pad_x = 3 * scale;
+    let pad_y = 2 * scale;
+    let text_w = chars.len() * 6 * scale - scale;
+    let text_h = 7 * scale;
+
+    let tile_x1 = tile_x0 + tile_w;
+    let tile_y1 = tile_y0 + tile_h;
+    let bx0 = tile_x0 + 6;
+    let by0 = tile_y0 + 6;
+    if bx0 >= tile_x1 || by0 >= tile_y1 {
+        return;
+    }
+    let bx1 = (bx0 + text_w + 2 * pad_x).min(tile_x1);
+    let by1 = (by0 + text_h + 2 * pad_y).min(tile_y1);
+
+    // Semi-transparent dark backdrop (alpha = 0.65 toward black).
+    for py in by0..by1 {
+        let row_off = py * grid_w * 3;
+        for px in bx0..bx1 {
+            let p = row_off + px * 3;
+            rgb[p] = ((rgb[p] as u32 * 35 + 50) / 100) as u8;
+            rgb[p + 1] = ((rgb[p + 1] as u32 * 35 + 50) / 100) as u8;
+            rgb[p + 2] = ((rgb[p + 2] as u32 * 35 + 50) / 100) as u8;
+        }
+    }
+
+    // Crisp white 5x7 glyphs strictly clipped to [bx0..bx1, by0..by1].
+    let tx0 = bx0 + pad_x;
+    let ty0 = by0 + pad_y;
+    for (ci, &ch) in chars.iter().enumerate() {
+        let glyph = glyph_5x7(ch);
+        let gx_base = tx0 + ci * 6 * scale;
+        for (gy, &row_bits) in glyph.iter().enumerate() {
+            if row_bits == 0 {
+                continue;
+            }
+            for gx in 0..5usize {
+                if (row_bits & (1u8 << (4 - gx))) == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    let py = ty0 + gy * scale + sy;
+                    if py >= by1 {
+                        continue;
+                    }
+                    let row_off = py * grid_w * 3;
+                    for sx in 0..scale {
+                        let px = gx_base + gx * scale + sx;
+                        if px >= bx1 {
+                            continue;
+                        }
+                        let p = row_off + px * 3;
+                        rgb[p] = 255;
+                        rgb[p + 1] = 255;
+                        rgb[p + 2] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compose a QC contact sheet directly from planar decoded VAE RGB frames `[out_t, 3, out_h, out_w]`
+/// in `[0.0, 1.0]`, returning packed `rgb24` bytes plus `(grid_w, grid_h)` (both guaranteed even).
+pub fn compose_qc_sheet_rgb24(
+    vid_tchw: &[f32],
+    out_t: usize,
+    out_h: usize,
+    out_w: usize,
+    fps: u32,
+    cfg: &QcSheetConfig,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    if out_t == 0 || out_h == 0 || out_w == 0 {
+        return Err(format!(
+            "cannot compose QC sheet from empty video ({}x{}x{})",
+            out_t, out_w, out_h
+        ));
+    }
+    if !(1..=12).contains(&cfg.cols)
+        || !(1..=12).contains(&cfg.rows)
+        || cfg.cols * cfg.rows > 64
+    {
+        return Err(format!(
+            "invalid QC sheet grid {}x{} (cols/rows must be 1..=12, total <= 64)",
+            cfg.cols, cfg.rows
+        ));
+    }
+    let hw = out_h
+        .checked_mul(out_w)
+        .ok_or("QC sheet frame dimensions overflow")?;
+    let frame_elems = hw
+        .checked_mul(3)
+        .ok_or("QC sheet frame element count overflow")?;
+    let expected_len = out_t
+        .checked_mul(frame_elems)
+        .ok_or("QC sheet buffer size overflow")?;
+    if vid_tchw.len() != expected_len {
+        return Err(format!(
+            "QC sheet vid_tchw len {} != expected {} ({}x3x{}x{})",
+            vid_tchw.len(),
+            expected_len,
+            out_t,
+            out_h,
+            out_w
+        ));
+    }
+
+    let raw_tile_w = if cfg.tile_width == 0 {
+        out_w.min(480)
+    } else {
+        cfg.tile_width
+    };
+    let tile_w = (raw_tile_w & !1).max(2);
+    let raw_tile_h = (out_h * tile_w + out_w / 2) / out_w;
+    let tile_h = ((raw_tile_h + 1) & !1).max(2);
+
+    let gutter = 2usize;
+    let grid_w = cfg.cols * tile_w + (cfg.cols + 1) * gutter;
+    let grid_h = cfg.rows * tile_h + (cfg.rows + 1) * gutter;
+    let mut rgb = vec![24u8; grid_w * grid_h * 3];
+
+    let indices = select_qc_frame_indices(out_t, cfg.cols * cfg.rows);
+    let exact_size = tile_w == out_w && tile_h == out_h;
+
+    let x_map: Vec<(usize, usize, f32)> = if exact_size {
+        Vec::new()
+    } else {
+        let max_x = (out_w - 1) as f32;
+        (0..tile_w)
+            .map(|dx| {
+                let sx = ((dx as f32 + 0.5) * (out_w as f32) / (tile_w as f32) - 0.5)
+                    .clamp(0.0, max_x);
+                let sx0 = sx.floor() as usize;
+                let sx1 = (sx0 + 1).min(out_w - 1);
+                (sx0, sx1, sx - sx0 as f32)
+            })
+            .collect()
+    };
+
+    let y_map: Vec<(usize, usize, f32)> = if exact_size {
+        Vec::new()
+    } else {
+        let max_y = (out_h - 1) as f32;
+        (0..tile_h)
+            .map(|dy| {
+                let sy = ((dy as f32 + 0.5) * (out_h as f32) / (tile_h as f32) - 0.5)
+                    .clamp(0.0, max_y);
+                let sy0 = sy.floor() as usize;
+                let sy1 = (sy0 + 1).min(out_h - 1);
+                (sy0, sy1, sy - sy0 as f32)
+            })
+            .collect()
+    };
+
+    let fps_f = fps.max(1) as f64;
+    for (slot, &t) in indices.iter().enumerate() {
+        let col = slot % cfg.cols;
+        let row = slot / cfg.cols;
+        let x0 = gutter + col * (tile_w + gutter);
+        let y0 = gutter + row * (tile_h + gutter);
+
+        let frame = &vid_tchw[t * frame_elems..(t + 1) * frame_elems];
+        let r_plane = &frame[0..hw];
+        let g_plane = &frame[hw..2 * hw];
+        let b_plane = &frame[2 * hw..3 * hw];
+
+        if exact_size {
+            for dy in 0..tile_h {
+                let src_row = dy * out_w;
+                let dst_row = (y0 + dy) * grid_w * 3 + x0 * 3;
+                for dx in 0..tile_w {
+                    let sp = src_row + dx;
+                    let dp = dst_row + dx * 3;
+                    rgb[dp] = (r_plane[sp].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    rgb[dp + 1] = (g_plane[sp].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    rgb[dp + 2] = (b_plane[sp].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        } else {
+            for (dy, &(sy0, sy1, fy)) in y_map.iter().enumerate() {
+                let wy0 = 1.0 - fy;
+                let wy1 = fy;
+                let row0 = sy0 * out_w;
+                let row1 = sy1 * out_w;
+                let dst_row = (y0 + dy) * grid_w * 3 + x0 * 3;
+                for (dx, &(sx0, sx1, fx)) in x_map.iter().enumerate() {
+                    let wx0 = 1.0 - fx;
+                    let wx1 = fx;
+                    let w00 = wx0 * wy0;
+                    let w10 = wx1 * wy0;
+                    let w01 = wx0 * wy1;
+                    let w11 = wx1 * wy1;
+                    let i00 = row0 + sx0;
+                    let i10 = row0 + sx1;
+                    let i01 = row1 + sx0;
+                    let i11 = row1 + sx1;
+                    let r = r_plane[i00] * w00
+                        + r_plane[i10] * w10
+                        + r_plane[i01] * w01
+                        + r_plane[i11] * w11;
+                    let g = g_plane[i00] * w00
+                        + g_plane[i10] * w10
+                        + g_plane[i01] * w01
+                        + g_plane[i11] * w11;
+                    let b = b_plane[i00] * w00
+                        + b_plane[i10] * w10
+                        + b_plane[i01] * w01
+                        + b_plane[i11] * w11;
+                    let dp = dst_row + dx * 3;
+                    rgb[dp] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    rgb[dp + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    rgb[dp + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+
+        if cfg.draw_labels {
+            let label = format!("f{:03} {:.1}s", t, t as f64 / fps_f);
+            draw_qc_tile_label(&mut rgb, grid_w, x0, y0, tile_w, tile_h, &label);
+        }
+    }
+
+    Ok((rgb, grid_w, grid_h))
+}
+
+/// Encode a single packed `rgb24` image to `.jpg`/`.jpeg`, `.png`, or `.webp` via a single FFmpeg pipe.
+pub fn write_rgb24_image_via_ffmpeg<P: AsRef<Path>>(
+    path: P,
+    rgb24: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<(), String> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or("rgb24 image dimensions overflow")?;
+    if width == 0 || height == 0 || rgb24.len() != expected {
+        return Err(format!(
+            "rgb24 buffer len {} != expected {} ({}x{}x3)",
+            rgb24.len(),
+            expected,
+            width,
+            height
+        ));
+    }
+
+    let out_path = path.as_ref();
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        return Err(format!(
+            "QC sheet output path {:?} must include an image extension (.jpg, .png, .webp)",
+            out_path
+        ));
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create qc sheet dir {:?}: {}", parent, e))?;
+        }
+    }
+
+    let size_arg = format!("{}x{}", width, height);
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-v".into(),
+        "error".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "-s".into(),
+        size_arg,
+        "-i".into(),
+        "-".into(),
+        "-frames:v".into(),
+        "1".into(),
+    ];
+    match ext.as_str() {
+        "jpg" | "jpeg" => args.extend(["-q:v".into(), "2".into()]),
+        "webp" => args.extend(["-quality".into(), "90".into()]),
+        "png" => args.extend(["-compression_level".into(), "6".into()]),
+        _ => {}
+    }
+    args.push(out_path.to_string_lossy().to_string());
+
+    let mut child = Command::new(resolve_tool_bin("ffmpeg"))
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ffmpeg qc sheet encoder: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(rgb24) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("write qc sheet rgb24 to ffmpeg stdin: {}", e));
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait ffmpeg qc sheet encoder: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg qc sheet export failed ({:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid_clip(colors: &[[f32; 3]], h: usize, w: usize) -> Vec<f32> {
+        let hw = h * w;
+        let mut out = Vec::with_capacity(colors.len() * 3 * hw);
+        for &[r, g, b] in colors {
+            out.extend(std::iter::repeat_n(r, hw));
+            out.extend(std::iter::repeat_n(g, hw));
+            out.extend(std::iter::repeat_n(b, hw));
+        }
+        out
+    }
+
+    fn pixel_at(rgb: &[u8], w: usize, x: usize, y: usize) -> [u8; 3] {
+        let p = (y * w + x) * 3;
+        [rgb[p], rgb[p + 1], rgb[p + 2]]
+    }
+
+    #[test]
+    fn parse_qc_grid_valid_and_invalid() {
+        assert_eq!(parse_qc_grid("4x2").unwrap(), (4, 2));
+        assert_eq!(parse_qc_grid("3X3").unwrap(), (3, 3));
+        assert_eq!(parse_qc_grid(" 1x1 ").unwrap(), (1, 1));
+        assert_eq!(parse_qc_grid("8x8").unwrap(), (8, 8));
+        assert_eq!(parse_qc_grid("12x5").unwrap(), (12, 5));
+
+        assert!(parse_qc_grid("0x2").is_err());
+        assert!(parse_qc_grid("2x0").is_err());
+        assert!(parse_qc_grid("4x").is_err());
+        assert!(parse_qc_grid("x2").is_err());
+        assert!(parse_qc_grid("13x2").is_err());
+        assert!(parse_qc_grid("2x13").is_err());
+        assert!(parse_qc_grid("10x10").is_err());
+        assert!(parse_qc_grid("4x2x1").is_err());
+        assert!(parse_qc_grid("").is_err());
+    }
+
+    #[test]
+    fn select_qc_frame_indices_uniform_and_edge_cases() {
+        let idx = select_qc_frame_indices(124, 8);
+        assert_eq!(idx.len(), 8);
+        assert_eq!(idx[0], 0);
+        assert_eq!(*idx.last().unwrap(), 123);
+        assert!(idx.windows(2).all(|w| w[0] < w[1]));
+
+        assert_eq!(select_qc_frame_indices(5, 8), vec![0, 1, 2, 3, 4]);
+        assert_eq!(select_qc_frame_indices(1, 8), vec![0]);
+        assert_eq!(select_qc_frame_indices(10, 1), vec![0]);
+        assert!(select_qc_frame_indices(0, 8).is_empty());
+        assert!(select_qc_frame_indices(10, 0).is_empty());
+    }
+
+    #[test]
+    fn compose_qc_sheet_exact_copy_and_downscale() {
+        let colors = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let clip = make_solid_clip(&colors, 32, 64);
+
+        // 1:1 copy (tile_width=64, 2x2 grid)
+        let cfg = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 64,
+            draw_labels: false,
+        };
+        let (rgb, gw, gh) = compose_qc_sheet_rgb24(&clip, 4, 32, 64, 24, &cfg).unwrap();
+        assert_eq!((gw, gh), (134, 70));
+        assert_eq!(rgb.len(), 134 * 70 * 3);
+        assert_eq!(pixel_at(&rgb, gw, 0, 0), [24, 24, 24]);
+        assert_eq!(pixel_at(&rgb, gw, 66, 20), [24, 24, 24]);
+        assert_eq!(pixel_at(&rgb, gw, 2 + 32, 2 + 16), [255, 0, 0]);
+        assert_eq!(pixel_at(&rgb, gw, 2 + 64 + 2 + 32, 2 + 16), [0, 255, 0]);
+        assert_eq!(pixel_at(&rgb, gw, 2 + 32, 2 + 32 + 2 + 16), [0, 0, 255]);
+        assert_eq!(
+            pixel_at(&rgb, gw, 2 + 64 + 2 + 32, 2 + 32 + 2 + 16),
+            [255, 255, 255]
+        );
+
+        // 2x bilinear downscale (tile_width=32 -> tile 32x16)
+        let cfg_half = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 32,
+            draw_labels: false,
+        };
+        let (rgb2, gw2, gh2) = compose_qc_sheet_rgb24(&clip, 4, 32, 64, 24, &cfg_half).unwrap();
+        assert_eq!((gw2, gh2), (70, 38));
+        assert_eq!(pixel_at(&rgb2, gw2, 0, 0), [24, 24, 24]);
+        assert_eq!(pixel_at(&rgb2, gw2, 2 + 16, 2 + 8), [255, 0, 0]);
+        assert_eq!(pixel_at(&rgb2, gw2, 2 + 32 + 2 + 16, 2 + 8), [0, 255, 0]);
+        assert_eq!(pixel_at(&rgb2, gw2, 2 + 16, 2 + 16 + 2 + 8), [0, 0, 255]);
+        assert_eq!(
+            pixel_at(&rgb2, gw2, 2 + 32 + 2 + 16, 2 + 16 + 2 + 8),
+            [255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn compose_qc_sheet_labels_stamp_within_tile_bounds() {
+        let colors = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let clip = make_solid_clip(&colors, 32, 64);
+
+        let cfg_plain = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 64,
+            draw_labels: false,
+        };
+        let cfg_labeled = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 64,
+            draw_labels: true,
+        };
+        let (plain, gw, gh) = compose_qc_sheet_rgb24(&clip, 4, 32, 64, 24, &cfg_plain).unwrap();
+        let (labeled, gw_l, gh_l) =
+            compose_qc_sheet_rgb24(&clip, 4, 32, 64, 24, &cfg_labeled).unwrap();
+        assert_eq!((gw, gh), (gw_l, gh_l));
+
+        // Every tile's label zone (x0+6..x0+40, y0+6..y0+16) must differ from the clean frame.
+        let tile_origins = [(2usize, 2usize), (68, 2), (2, 36), (68, 36)];
+        for &(x0, y0) in &tile_origins {
+            let mut changed = 0usize;
+            for py in (y0 + 6)..(y0 + 16) {
+                for px in (x0 + 6)..(x0 + 40) {
+                    if pixel_at(&labeled, gw, px, py) != pixel_at(&plain, gw, px, py) {
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(
+                changed > 20,
+                "expected label pixels to differ in tile ({}, {}), got {}",
+                x0,
+                y0,
+                changed
+            );
+        }
+
+        // All gutter pixels (outer border and inner dividers) must remain untouched [24, 24, 24].
+        for py in 0..gh {
+            for px in 0..gw {
+                let in_gutter = px < 2
+                    || px >= gw - 2
+                    || (66..68).contains(&px)
+                    || py < 2
+                    || py >= gh - 2
+                    || (34..36).contains(&py);
+                if in_gutter {
+                    assert_eq!(
+                        pixel_at(&labeled, gw, px, py),
+                        [24, 24, 24],
+                        "label spilled into gutter at ({}, {})",
+                        px,
+                        py
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compose_qc_sheet_fewer_frames_leaves_tail_dark() {
+        let clip = make_solid_clip(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 32, 64);
+        let cfg = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 64,
+            draw_labels: false,
+        };
+        let (rgb, gw, _) = compose_qc_sheet_rgb24(&clip, 2, 32, 64, 24, &cfg).unwrap();
+        assert_eq!(pixel_at(&rgb, gw, 2 + 32, 2 + 16), [255, 0, 0]);
+        assert_eq!(pixel_at(&rgb, gw, 68 + 32, 2 + 16), [0, 255, 0]);
+        assert_eq!(pixel_at(&rgb, gw, 2 + 32, 36 + 16), [24, 24, 24]);
+        assert_eq!(pixel_at(&rgb, gw, 68 + 32, 36 + 16), [24, 24, 24]);
+    }
+
+    #[test]
+    fn write_rgb24_image_via_ffmpeg_pipe_roundtrip() {
+        let ffmpeg_ok = Command::new(resolve_tool_bin("ffmpeg"))
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ffmpeg_ok {
+            return;
+        }
+
+        let clip = make_solid_clip(
+            &[
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+            ],
+            32,
+            64,
+        );
+        let cfg = QcSheetConfig {
+            cols: 2,
+            rows: 2,
+            tile_width: 64,
+            draw_labels: true,
+        };
+        let (rgb, gw, gh) = compose_qc_sheet_rgb24(&clip, 4, 32, 64, 24, &cfg).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "h3rust_qc_sheet_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let png_path = dir.join("nested").join("sheet.png");
+        let jpg_path = dir.join("nested").join("sheet.jpg");
+
+        let res = (|| -> Result<(), String> {
+            write_rgb24_image_via_ffmpeg(&png_path, &rgb, gw, gh)?;
+            write_rgb24_image_via_ffmpeg(&jpg_path, &rgb, gw, gh)?;
+
+            let png_bytes =
+                std::fs::read(&png_path).map_err(|e| format!("read png: {}", e))?;
+            assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+            let jpg_bytes =
+                std::fs::read(&jpg_path).map_err(|e| format!("read jpg: {}", e))?;
+            assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+            let (dec_f32, dw, dh) = load_image_rgb_f32(&png_path, Some(gw), Some(gh), false)?;
+            assert_eq!((dw, dh), (gw, gh));
+            assert_eq!(dec_f32.len(), rgb.len());
+            for (i, (&orig, &dec)) in rgb.iter().zip(dec_f32.iter()).enumerate() {
+                let dec_u8 = (dec * 255.0 + 0.5) as u8;
+                assert_eq!(orig, dec_u8, "PNG pixel mismatch at byte {}", i);
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+}

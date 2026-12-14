@@ -880,6 +880,10 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --out <prefix>                    Output prefix (writes _master_10bit444.mp4, _preview_8bit420.mp4, .wav)
   --no-preview                      Skip 8-bit 4:2:0 H.264 preview stream
   --video-only                      Skip Audio VAE decode, .wav export, and MP4 audio muxing (video-only output)
+  --qc-sheet <path|auto>            Export native QC contact sheet (.jpg/.png/.webp, or 'auto' -> <out>_qc_sheet.jpg)
+  --qc-grid <CxR>                   Contact sheet grid cols x rows (default: 4x2; 1..=12 each, max 64 tiles)
+  --qc-tile-width <px>              Contact sheet tile width in px (default: 0 = auto min(width, 480); >= 64)
+  --no-qc-labels                    Disable 5x7 frame/time label overlay on QC contact sheet tiles
   --device <id>                     CUDA device index (default: auto RTX 5090)
   --pci-bus <hex>                   Pin GPU by PCI bus ID hex (e.g. 02/04 for 5090, 07 for 4090)
   --cancel-file <path>              Gracefully stop after current GPU layer & reset device when file appears
@@ -1171,6 +1175,18 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
             "--out" => req.out_prefix = next(&mut i, flag)?,
             "--no-preview" => req.export_preview = false,
             "--video-only" => req.video_only = true,
+            "--qc-sheet" => req.qc_sheet_path = Some(next(&mut i, flag)?),
+            "--qc-grid" => {
+                let s = next(&mut i, flag)?;
+                req.qc_grid = io_media::parse_qc_grid(&s)?;
+            }
+            "--qc-tile-width" => {
+                let s = next(&mut i, flag)?;
+                req.qc_tile_width = s
+                    .parse()
+                    .map_err(|_| format!("invalid --qc-tile-width '{}'", s))?;
+            }
+            "--no-qc-labels" => req.qc_labels = false,
             "--device" => {
                 let s = next(&mut i, flag)?;
                 device = Some(s.parse().map_err(|_| format!("invalid --device '{}'", s))?);
@@ -1771,5 +1787,32 @@ mod tests {
         .unwrap();
         assert!(vo_lock.req.video_only);
         assert_eq!(vo_lock.req.lock_audio_wav.as_deref(), Some("lock.wav"));
+    }
+
+    #[test]
+    fn parse_generate_args_qc_sheet_flags() {
+        let def = parse_generate_args(&[]).unwrap();
+        assert!(def.req.qc_sheet_path.is_none());
+        assert_eq!(def.req.qc_grid, (4, 2));
+        assert_eq!(def.req.qc_tile_width, 0);
+        assert!(def.req.qc_labels);
+
+        let args = to_args(&[
+            "--qc-sheet",
+            "auto",
+            "--qc-grid",
+            "3X2",
+            "--qc-tile-width",
+            "320",
+            "--no-qc-labels",
+        ]);
+        let parsed = parse_generate_args(&args).unwrap();
+        assert_eq!(parsed.req.qc_sheet_path.as_deref(), Some("auto"));
+        assert_eq!(parsed.req.qc_grid, (3, 2));
+        assert_eq!(parsed.req.qc_tile_width, 320);
+        assert!(!parsed.req.qc_labels);
+
+        let bad_grid = to_args(&["--qc-grid", "10x10"]);
+        assert!(parse_generate_args(&bad_grid).is_err());
     }
 }
