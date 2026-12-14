@@ -219,6 +219,25 @@ pub struct GpuBuf {
 unsafe impl Send for GpuBuf {}
 unsafe impl Sync for GpuBuf {}
 
+/// Clear thread-local sticky CUDA/HIP error after a recoverable `try_alloc` failure
+/// so subsequent kernel launches calling `cudaGetLastError()` do not panic on a stale error.
+fn clear_last_gpu_error() {
+    #[cfg(not(feature = "hip"))]
+    unsafe {
+        unsafe extern "C" {
+            fn cudaGetLastError() -> i32;
+        }
+        let _ = cudaGetLastError();
+    }
+    #[cfg(feature = "hip")]
+    unsafe {
+        unsafe extern "C" {
+            fn hipGetLastError() -> i32;
+        }
+        let _ = hipGetLastError();
+    }
+}
+
 impl GpuBuf {
     pub fn alloc(bytes: usize) -> Self {
         Self::try_alloc(bytes).expect("h3_cuda_malloc")
@@ -234,6 +253,7 @@ impl GpuBuf {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { ffi::h3_cuda_malloc(&mut ptr, bytes) };
         if rc != 0 || ptr.is_null() {
+            clear_last_gpu_error();
             return Err(format!(
                 "h3_cuda_malloc({:.2} GiB) failed with CUDA error {}",
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -332,6 +352,7 @@ impl PinnedBuf {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { ffi::h3_cuda_malloc_host(&mut ptr, bytes) };
         if rc != 0 || ptr.is_null() {
+            clear_last_gpu_error();
             return Err(format!(
                 "h3_cuda_malloc_host({:.2} GiB) failed with CUDA error {}",
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -345,39 +366,44 @@ impl PinnedBuf {
         })
     }
 
+    fn try_alloc_pageable(bytes: usize) -> Result<Self, String> {
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                bytes: 0,
+                is_pinned: false,
+            });
+        }
+        let layout = std::alloc::Layout::from_size_align(bytes, 256)
+            .map_err(|e| format!("pageable host alloc layout failed: {}", e))?;
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            return Err(format!(
+                "pageable host alloc({:.2} GiB) failed",
+                bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+        Ok(Self {
+            ptr,
+            bytes,
+            is_pinned: false,
+        })
+    }
+
     /// Allocate host buffer for parked snapshots / one-shot Qwen offload:
     /// On Windows ROCm/HIP (WDDM), total `hipHostMalloc` pinned memory across the process
-    /// faults `hipMemcpyAsync` with error 719 past ~23 GiB. Using 256B-aligned pageable host
-    /// memory for low-frequency parked snapshots & Qwen layers keeps pinned RAM comfortably
-    /// under ~17 GiB so `keep_model=true` resident mode never hits the WDDM ceiling.
+    /// faults `hipMemcpyAsync` with error 719 past ~23 GiB. On Windows CUDA (16 GiB GPUs with
+    /// heavy DiT layer offload), `cudaMallocHost` can hit the WDDM pinned-memory cap when parking
+    /// an extra snapshot — falling back to 256B-aligned pageable host memory preserves the warm
+    /// LoRA-merged snapshot across waves without dropping the cached DiT.
     pub fn try_alloc_cold(bytes: usize) -> Result<Self, String> {
         #[cfg(all(feature = "hip", windows))]
         {
-            if bytes == 0 {
-                return Ok(Self {
-                    ptr: std::ptr::null_mut(),
-                    bytes: 0,
-                    is_pinned: false,
-                });
-            }
-            let layout = std::alloc::Layout::from_size_align(bytes, 256)
-                .map_err(|e| format!("pageable host alloc layout failed: {}", e))?;
-            let ptr = unsafe { std::alloc::alloc(layout) };
-            if ptr.is_null() {
-                return Err(format!(
-                    "pageable host alloc({:.2} GiB) failed",
-                    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                ));
-            }
-            Ok(Self {
-                ptr,
-                bytes,
-                is_pinned: false,
-            })
+            Self::try_alloc_pageable(bytes)
         }
         #[cfg(not(all(feature = "hip", windows)))]
         {
-            Self::try_alloc(bytes)
+            Self::try_alloc(bytes).or_else(|_| Self::try_alloc_pageable(bytes))
         }
     }
 

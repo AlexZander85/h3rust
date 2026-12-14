@@ -804,7 +804,7 @@ Commands:
   h3rust info
   h3rust reset-gpu <--pci-bus <hex> | --device <id>>
   h3rust generate [options]
-  h3rust run-manifest <project.json> [--device <id> | --pci-bus <hex>] [--cancel-file <path>]
+  h3rust run-manifest <project.json> [--device <id> | --pci-bus <hex>] [--cancel-file <path>] [--save-chain-frames]
   h3rust bench-load <safetensors_path> [device_id]
   h3rust bench-gemm
   h3rust bench-attn
@@ -1633,8 +1633,9 @@ fn main() {
         "generate" => cmd_generate(&args[2..]),
         "worker" => cmd_worker(&args[2..]),
         "run-manifest" => {
-            let path = args.get(2).expect("usage: h3rust run-manifest <project.json> [--device <id> | --pci-bus <hex>] [--cancel-file <path>]");
+            let path = args.get(2).expect("usage: h3rust run-manifest <project.json> [--device <id> | --pci-bus <hex>] [--cancel-file <path>] [--save-chain-frames]");
             let mut dev: Option<i32> = None;
+            let mut save_chain_frames = false;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1661,13 +1662,17 @@ fn main() {
                         cuda_mem::set_cancel_file(Some(p));
                         i += 2;
                     }
+                    "--save-chain-frames" => {
+                        save_chain_frames = true;
+                        i += 1;
+                    }
                     other => {
                         eprintln!("Unknown option '{}' for run-manifest", other);
                         std::process::exit(1);
                     }
                 }
             }
-            if let Err(e) = pipeline::run_manifest(path, dev) {
+            if let Err(e) = pipeline::run_manifest_with_opts(path, dev, save_chain_frames) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }

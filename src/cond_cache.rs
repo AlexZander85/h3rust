@@ -11,6 +11,7 @@
 
 use crate::dit::{KeyframeCond, RefBlock};
 use crate::pipeline::{CutRequest, ModelPaths};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -197,6 +198,25 @@ pub fn hash_file_fingerprint(h: &mut Sha256, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Hash a media reference: if it is a virtual `cut:<id>:<selector>` chain reference,
+/// feed its precomputed in-memory RGB f32 SHA-256 hex (namespaced with `CHAIN_RGB_F32:`);
+/// otherwise fall back to the exact filesystem `hash_file_fingerprint`.
+pub fn hash_media_ref(
+    h: &mut Sha256,
+    path: &str,
+    chain_hashes: Option<&HashMap<String, String>>,
+) -> Result<(), String> {
+    if path.starts_with("cut:") {
+        let hex = chain_hashes
+            .and_then(|m| m.get(path))
+            .ok_or_else(|| format!("missing chain frame hash for virtual ref '{}'", path))?;
+        h.update_str("CHAIN_RGB_F32:");
+        h.update_str(hex);
+        return Ok(());
+    }
+    hash_file_fingerprint(h, path)
+}
+
 /// Lightweight metadata-only fingerprint for large multi-GB model files (name + size + mtime).
 fn hash_model_stat(h: &mut Sha256, path: &str) {
     let fname = Path::new(path)
@@ -217,7 +237,11 @@ fn hash_model_stat(h: &mut Sha256, path: &str) {
 }
 
 /// Compute SHA-256 key for a full `PreparedCut` (seed/LoRA/steps/attn independent!).
-pub fn prepared_cut_cache_key(models: &ModelPaths, req: &CutRequest) -> Result<String, String> {
+pub fn prepared_cut_cache_key(
+    models: &ModelPaths,
+    req: &CutRequest,
+    chain_hashes: Option<&HashMap<String, String>>,
+) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update_str("H3PC_V2");
     hash_model_stat(&mut h, &models.qwen_path);
@@ -245,11 +269,11 @@ pub fn prepared_cut_cache_key(models: &ModelPaths, req: &CutRequest) -> Result<S
 
     h.update_u64(req.ref_images.len() as u64);
     for p in &req.ref_images {
-        hash_file_fingerprint(&mut h, p)?;
+        hash_media_ref(&mut h, p, chain_hashes)?;
     }
     h.update_u64(req.ref_videos.len() as u64);
     for p in &req.ref_videos {
-        hash_file_fingerprint(&mut h, p)?;
+        hash_media_ref(&mut h, p, chain_hashes)?;
     }
     h.update_u64(req.ref_video_audios.len() as u64);
     for (idx, p) in &req.ref_video_audios {
@@ -262,16 +286,16 @@ pub fn prepared_cut_cache_key(models: &ModelPaths, req: &CutRequest) -> Result<S
     }
     h.update_u64(req.first_key.is_some() as u64);
     if let Some(ref p) = req.first_key {
-        hash_file_fingerprint(&mut h, p)?;
+        hash_media_ref(&mut h, p, chain_hashes)?;
     }
     h.update_u64(req.last_key.is_some() as u64);
     if let Some(ref p) = req.last_key {
-        hash_file_fingerprint(&mut h, p)?;
+        hash_media_ref(&mut h, p, chain_hashes)?;
     }
     h.update_u64(req.guide_keys.len() as u64);
     for (f_idx, p) in &req.guide_keys {
         h.update_u64(*f_idx as i64 as u64);
-        hash_file_fingerprint(&mut h, p)?;
+        hash_media_ref(&mut h, p, chain_hashes)?;
     }
     h.update_u64(req.dialogue_wav.is_some() as u64);
     if let Some(ref p) = req.dialogue_wav {
@@ -292,6 +316,7 @@ pub fn media_latent_cache_key(
     w: usize,
     h_px: usize,
     extra: usize,
+    chain_hashes: Option<&HashMap<String, String>>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update_str("H3ML_V1");
@@ -300,7 +325,7 @@ pub fn media_latent_cache_key(
     h.update_u64(w as u64);
     h.update_u64(h_px as u64);
     h.update_u64(extra as u64);
-    hash_file_fingerprint(&mut h, media_path)?;
+    hash_media_ref(&mut h, media_path, chain_hashes)?;
     Ok(h.finalize_hex())
 }
 
@@ -671,6 +696,61 @@ mod tests {
         assert_eq!(
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn media_latent_cache_key_supports_virtual_chain_refs() {
+        let mut hashes = HashMap::new();
+        hashes.insert("cut:cut01:last".to_string(), "deadbeef".repeat(8));
+
+        let k1 = media_latent_cache_key(
+            "nonexistent_vae.safetensors",
+            "cut:cut01:last",
+            "keyframe",
+            1280,
+            704,
+            1,
+            Some(&hashes),
+        )
+        .unwrap();
+        let k2 = media_latent_cache_key(
+            "nonexistent_vae.safetensors",
+            "cut:cut01:last",
+            "keyframe",
+            1280,
+            704,
+            1,
+            Some(&hashes),
+        )
+        .unwrap();
+        assert_eq!(k1, k2);
+
+        hashes.insert("cut:cut01:last".to_string(), "cafebabe".repeat(8));
+        let k3 = media_latent_cache_key(
+            "nonexistent_vae.safetensors",
+            "cut:cut01:last",
+            "keyframe",
+            1280,
+            704,
+            1,
+            Some(&hashes),
+        )
+        .unwrap();
+        assert_ne!(k1, k3);
+
+        // Missing chain hash must return Err rather than trying fs::metadata("cut:...")
+        assert!(
+            media_latent_cache_key(
+                "nonexistent_vae.safetensors",
+                "cut:cut01:last",
+                "keyframe",
+                1280,
+                704,
+                1,
+                None,
+            )
+            .is_err()
         );
     }
 }

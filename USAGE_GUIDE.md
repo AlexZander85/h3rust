@@ -298,7 +298,63 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 - `previz_scale`: プリビズの空間解像度倍率（既定 `0.5`、`--previz-scale` 相当）
 - `video_vae_int8`: `true`（既定）で Phase 3 Video VAE デコーダを融合 W8A8 CUTLASS INT8 実行（`false` で厳密 FP16）
 - `guide_keys`: `[frame_idx, path]`（または `[path, frame_idx]`）の配列
-- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`
+- `guide_video` / `guide_video_frames`: 継続アンカー動画（末尾 N フレーム＋音声、既定 `22` フレーム）
+- `save_chain_frames`: `true`（または CLI `--save-chain-frames`）で、カット間で引き継いだフレームを `<prev.out_prefix>_chain_f<idx>.png` としても保存
+- `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `guide_video`, `guide_video_frames`, `dialogue_wav`, `lock_audio_wav`, `silence`, `skip_decode`, `out_prefix`
+
+### 6-1. カット間ネイティブ連結（`cut:<id>:<selector>` + Wave Scheduling）
+
+`cuts[]` 内の画像・動画パスに仮想参照 `cut:<id>:<selector>` を記述すると、`h3rust run-manifest` が **GPU 初期化前に DAG（依存グラフ）を静的検証**し、トポロジカルな Wave（波）単位で連続実行します。Wave 間では LoRA マージ済み DiT を pinned RAM スナップショットに保持して再利用するため、外部 FFmpeg 切り出しやプロセス再起動（約 15〜16 秒の DiT 再読込）なしでシームレスに連結できます。`cut:` 参照を含まない既存マニフェストは従来と完全に同じ 1 Wave 経路で実行されます。
+
+| 参照構文 | 意味 | 指定可能フィールド |
+|---|---|---|
+| `cut:<id>:last` | 対象カットの最終デコードフレーム（`frame:-1` の別名） | `first_key`, `last_key`, `guide_keys`, `ref_images` |
+| `cut:<id>:first` | 対象カットの先頭フレーム（`frame:0` の別名） | `first_key`, `last_key`, `guide_keys`, `ref_images` |
+| `cut:<id>:frame:<isize>` | 0 始まりまたは負の末尾相対フレーム番号（`17k+5` 整列後フレーム範囲内） | `first_key`, `last_key`, `guide_keys`, `ref_images` |
+| `cut:<id>:sec:<f64>` | 秒指定（`round(sec * prev.fps)`、負値・尺超過はエラー） | `first_key`, `last_key`, `guide_keys`, `ref_images` |
+| `cut:<id>:master` | 書き出し済み `<prev.out_prefix>_master_10bit444.mp4` への参照 | `guide_video`, `ref_videos` |
+
+```json
+{
+  "model": "ref2va-w6a8",
+  "loras": ["turbo:1.0"],
+  "width": 1280,
+  "height": 704,
+  "fps": 24,
+  "cond_cache_dir": "D:\\work\\h3_cond_cache",
+  "shared_ref_images": ["char_sheet.png"],
+  "cuts": [
+    {
+      "id": "cut01",
+      "frames": 124,
+      "seed": 3101,
+      "first_key": "shot01_start.png",
+      "prompt": "Character opens the wooden door...",
+      "out_prefix": "out/shot01"
+    },
+    {
+      "id": "cut_broll",
+      "frames": 73,
+      "seed": 3102,
+      "first_key": "broll_start.png",
+      "prompt": "Close-up of glowing compass...",
+      "out_prefix": "out/broll"
+    },
+    {
+      "id": "cut02",
+      "frames": 124,
+      "seed": 3103,
+      "first_key": "cut:cut01:last",
+      "ref_images": ["cut:cut01:sec:0.30"],
+      "prompt": "Continuing smoothly, character steps inside...",
+      "out_prefix": "out/shot02"
+    }
+  ]
+}
+```
+
+- 上記の例では `cut01` と独立な `cut_broll` が **Wave 0**、依存する `cut02` が **Wave 1** で実行されます。
+- 循環参照・自己参照・未定義 ID・重複 ID・`skip_decode: true` カットへの参照・フレーム範囲外・`shared_ref_images` 内の `cut:` 参照は、CUDA 初期化前に即座にエラー終了します。
 
 ---
 

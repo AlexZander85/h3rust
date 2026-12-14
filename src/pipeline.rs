@@ -11,7 +11,7 @@ use crate::ffi::{self, cuda_check};
 use crate::io_media::{
     DualFfmpegPipe, load_audio_stereo_32khz, load_image_rgb_f32, load_video_rgb_f32_fps,
     load_video_tail_rgb_and_audio, make_silence_stereo_32khz, probe_image_size,
-    write_wav_stereo_16bit,
+    resize_rgb_f32_lanczos, write_png_from_rgb_f32, write_wav_stereo_16bit,
 };
 use crate::json::{self, JsonValue};
 use crate::qwen3vl::{PromptSegment, Qwen3VL32B, VisionBlockInput};
@@ -20,7 +20,7 @@ use crate::sampler::{self, SeedRng, TorchCpuRng};
 use crate::tokenizer::QwenTokenizer;
 use crate::vae_audio::AudioVae;
 use crate::vae_video::VideoVae;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -501,6 +501,490 @@ struct ConditionCache {
     silence_audio: HashMap<usize, Vec<f32>>,
 }
 
+// ============================================================================
+// Native inter-cut chaining (`cut:<id>:<selector>`) + Topological Wave Planner
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChainSelector {
+    First,
+    Last,
+    Frame(isize),
+    Sec(f64),
+    Master,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainRef {
+    pub cut_id: String,
+    pub selector: ChainSelector,
+}
+
+#[derive(Clone)]
+pub struct ChainedFrame {
+    pub rgb_hwc: Vec<f32>, // [H, W, 3] in [0.0, 1.0]
+    pub width: usize,
+    pub height: usize,
+    pub sha256_hex: String, // deterministic SHA-256 hex for cond_cache
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainExtractGroup {
+    pub frame_idx: usize,
+    /// Virtual `cut:...` keys mapped to this `(cut_idx, frame_idx)` and the last wave that reads each key.
+    pub aliases: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+pub struct ChainedFrameStore {
+    frames: HashMap<String, Arc<ChainedFrame>>,
+    hashes: HashMap<String, String>,
+    last_use_wave: HashMap<String, usize>,
+    master_paths: HashMap<String, String>,
+}
+
+impl ChainedFrameStore {
+    pub fn register_frame(&mut self, group: &ChainExtractGroup, frame: ChainedFrame) {
+        let shared = Arc::new(frame);
+        for (ref_key, last_wave) in &group.aliases {
+            self.frames.insert(ref_key.clone(), Arc::clone(&shared));
+            self.hashes
+                .insert(ref_key.clone(), shared.sha256_hex.clone());
+            self.last_use_wave.insert(ref_key.clone(), *last_wave);
+        }
+    }
+
+    pub fn register_master(&mut self, cut_id: &str, master_path: String) {
+        self.master_paths.insert(cut_id.to_string(), master_path);
+    }
+
+    pub fn get_frame(&self, ref_key: &str) -> Option<&ChainedFrame> {
+        self.frames.get(ref_key).map(|a| a.as_ref())
+    }
+
+    pub fn get_master(&self, cut_id: &str) -> Result<String, String> {
+        self.master_paths
+            .get(cut_id)
+            .cloned()
+            .ok_or_else(|| format!("missing master video path for chained cut '{}'", cut_id))
+    }
+
+    pub fn hashes(&self) -> &HashMap<String, String> {
+        &self.hashes
+    }
+
+    /// Free in-memory frames that are no longer needed by any wave after `completed_wave`.
+    pub fn gc_after_wave(&mut self, completed_wave: usize) {
+        let drop_keys: Vec<String> = self
+            .last_use_wave
+            .iter()
+            .filter_map(|(k, &w)| if w <= completed_wave { Some(k.clone()) } else { None })
+            .collect();
+        for k in drop_keys {
+            self.frames.remove(&k);
+            self.hashes.remove(&k);
+            self.last_use_wave.remove(&k);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestWavePlan {
+    pub waves: Vec<Vec<usize>>,
+    pub cut_wave: Vec<usize>,
+    pub extract_plan: HashMap<usize, Vec<ChainExtractGroup>>,
+}
+
+/// Parse an optional virtual cut reference `cut:<id>:<selector>`.
+/// Returns `Ok(None)` for normal filesystem paths (including Windows drive paths like `C:\...`).
+pub fn parse_cut_ref(raw: &str) -> Result<Option<ChainRef>, String> {
+    let Some(rest) = raw.strip_prefix("cut:") else {
+        return Ok(None);
+    };
+    let Some((cut_id, sel_str)) = rest.split_once(':') else {
+        return Err(format!(
+            "invalid cut reference '{}' (expected cut:<id>:<selector>)",
+            raw
+        ));
+    };
+    if cut_id.is_empty() || sel_str.is_empty() {
+        return Err(format!(
+            "invalid cut reference '{}' (empty cut id or selector)",
+            raw
+        ));
+    }
+    let selector = match sel_str {
+        "last" => ChainSelector::Last,
+        "first" => ChainSelector::First,
+        "master" => ChainSelector::Master,
+        s if s.starts_with("frame:") => {
+            let num_str = &s["frame:".len()..];
+            let idx = num_str.parse::<isize>().map_err(|_| {
+                format!(
+                    "invalid frame index '{}' in cut reference '{}'",
+                    num_str, raw
+                )
+            })?;
+            ChainSelector::Frame(idx)
+        }
+        s if s.starts_with("sec:") => {
+            let num_str = &s["sec:".len()..];
+            let sec = num_str.parse::<f64>().map_err(|_| {
+                format!("invalid seconds '{}' in cut reference '{}'", num_str, raw)
+            })?;
+            if !sec.is_finite() || sec < 0.0 {
+                return Err(format!(
+                    "invalid seconds '{}' in cut reference '{}' (must be finite and >= 0)",
+                    num_str, raw
+                ));
+            }
+            ChainSelector::Sec(sec)
+        }
+        other => {
+            return Err(format!(
+                "unknown selector '{}' in cut reference '{}' (supported: first, last, frame:<n>, sec:<t>, master)",
+                other, raw
+            ));
+        }
+    };
+    Ok(Some(ChainRef {
+        cut_id: cut_id.to_string(),
+        selector,
+    }))
+}
+
+fn resolve_chain_frame_idx(
+    sel: &ChainSelector,
+    target_cut: &CutRequest,
+    raw_ref: &str,
+) -> Result<usize, String> {
+    let aligned_t = align_frame_count(target_cut.frames);
+    match sel {
+        ChainSelector::First => Ok(0),
+        ChainSelector::Last => Ok(aligned_t.saturating_sub(1)),
+        ChainSelector::Frame(k) => resolve_guide_frame_idx(*k, aligned_t).map_err(|_| {
+            format!(
+                "cut reference '{}' frame index {} is outside target cut '{}' ({} aligned frames)",
+                raw_ref, k, target_cut.id, aligned_t
+            )
+        }),
+        ChainSelector::Sec(s) => {
+            let fps = target_cut.fps.max(1) as f64;
+            let max_sec = aligned_t as f64 / fps;
+            if !s.is_finite() || *s < 0.0 || *s > max_sec + 1e-6 {
+                return Err(format!(
+                    "cut reference '{}' timestamp {:.3}s exceeds target cut '{}' duration {:.3}s ({}f @ {}fps)",
+                    raw_ref,
+                    s,
+                    target_cut.id,
+                    max_sec,
+                    aligned_t,
+                    target_cut.fps.max(1)
+                ));
+            }
+            let idx = (s * fps).round() as isize;
+            let clamped = idx.clamp(0, (aligned_t as isize) - 1) as usize;
+            Ok(clamped)
+        }
+        ChainSelector::Master => Err(format!(
+            "internal: expected frame selector, got ':master' in '{}'",
+            raw_ref
+        )),
+    }
+}
+
+/// Extract a single frame `[frame_idx]` from frame-major planar `[T, 3, H, W]` f32 video into
+/// interleaved `[H, W, 3]` f32 in `[0.0, 1.0]` with a deterministic SHA-256 fingerprint.
+pub fn extract_frame_chw_to_hwc(
+    vid_tchw: &[f32],
+    frame_idx: usize,
+    h: usize,
+    w: usize,
+) -> ChainedFrame {
+    let hw = h * w;
+    let base = frame_idx * 3 * hw;
+    let mut rgb_hwc = vec![0.0f32; hw * 3];
+    for p in 0..hw {
+        rgb_hwc[p * 3] = vid_tchw[base + p].clamp(0.0, 1.0);
+        rgb_hwc[p * 3 + 1] = vid_tchw[base + hw + p].clamp(0.0, 1.0);
+        rgb_hwc[p * 3 + 2] = vid_tchw[base + 2 * hw + p].clamp(0.0, 1.0);
+    }
+    let mut sha = cond_cache::Sha256::new();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(rgb_hwc.as_ptr() as *const u8, rgb_hwc.len() * 4)
+    };
+    sha.update(bytes);
+    ChainedFrame {
+        rgb_hwc,
+        width: w,
+        height: h,
+        sha256_hex: sha.finalize_hex(),
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ChainFieldKind {
+    Image,
+    Video,
+}
+
+/// Pre-flight DAG validator and Kahn topological wave planner.
+/// Runs before `GpuContext::create` for instant fail-fast validation (< 1 ms).
+pub fn plan_manifest_waves(cuts: &[CutRequest]) -> Result<ManifestWavePlan, String> {
+    let n = cuts.len();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    let mut first_dup_id: Option<&str> = None;
+    for (i, c) in cuts.iter().enumerate() {
+        if id_to_idx.contains_key(c.id.as_str()) {
+            if first_dup_id.is_none() {
+                first_dup_id = Some(c.id.as_str());
+            }
+        } else {
+            id_to_idx.insert(c.id.as_str(), i);
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut deps_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut raw_extracts: Vec<(usize, usize, String, usize)> = Vec::new();
+    let mut has_any_chain_ref = false;
+
+    for (i, c) in cuts.iter().enumerate() {
+        let mut fields: Vec<(&str, ChainFieldKind, &str)> = Vec::new();
+        if let Some(ref p) = c.first_key {
+            fields.push(("first_key", ChainFieldKind::Image, p.as_str()));
+        }
+        if let Some(ref p) = c.last_key {
+            fields.push(("last_key", ChainFieldKind::Image, p.as_str()));
+        }
+        for (_, p) in &c.guide_keys {
+            fields.push(("guide_keys", ChainFieldKind::Image, p.as_str()));
+        }
+        for p in &c.ref_images {
+            fields.push(("ref_images", ChainFieldKind::Image, p.as_str()));
+        }
+        if let Some(ref p) = c.guide_video {
+            fields.push(("guide_video", ChainFieldKind::Video, p.as_str()));
+        }
+        for p in &c.ref_videos {
+            fields.push(("ref_videos", ChainFieldKind::Video, p.as_str()));
+        }
+
+        for (field_name, field_kind, raw_path) in fields {
+            if raw_path.starts_with("cut:") {
+                has_any_chain_ref = true;
+                if let Some(dup) = first_dup_id {
+                    return Err(format!("duplicate cut id '{}' in manifest", dup));
+                }
+            }
+            let Some(cref) = parse_cut_ref(raw_path)? else {
+                continue;
+            };
+            match (field_kind, &cref.selector) {
+                (ChainFieldKind::Image, ChainSelector::Master) => {
+                    return Err(format!(
+                        "cut '{}': selector ':master' is only valid in guide_video/ref_videos, not in {} ('{}')",
+                        c.id, field_name, raw_path
+                    ));
+                }
+                (ChainFieldKind::Video, sel) if *sel != ChainSelector::Master => {
+                    return Err(format!(
+                        "cut '{}': frame selector in '{}' is only valid in first_key/last_key/guide_keys/ref_images, not in {} (use ':master')",
+                        c.id, raw_path, field_name
+                    ));
+                }
+                _ => {}
+            }
+
+            let Some(&target_idx) = id_to_idx.get(cref.cut_id.as_str()) else {
+                return Err(format!(
+                    "cut '{}': unknown cut id '{}' in '{}'",
+                    c.id, cref.cut_id, raw_path
+                ));
+            };
+            if target_idx == i {
+                return Err(format!(
+                    "cut '{}': self-reference '{}' is not allowed",
+                    c.id, raw_path
+                ));
+            }
+            if cuts[target_idx].skip_decode {
+                return Err(format!(
+                    "cut '{}': cannot reference '{}' because target cut '{}' has skip_decode=true",
+                    c.id, raw_path, cuts[target_idx].id
+                ));
+            }
+
+            if field_kind == ChainFieldKind::Image {
+                let frame_idx = resolve_chain_frame_idx(&cref.selector, &cuts[target_idx], raw_path)?;
+                raw_extracts.push((target_idx, frame_idx, raw_path.to_string(), i));
+            }
+
+            if seen_edges.insert((target_idx, i)) {
+                adj[target_idx].push(i);
+                deps_of[i].push(target_idx);
+                in_degree[i] += 1;
+            }
+        }
+    }
+
+    if !has_any_chain_ref {
+        let wave0: Vec<usize> = (0..n).collect();
+        let waves = if n == 0 { Vec::new() } else { vec![wave0] };
+        return Ok(ManifestWavePlan {
+            waves,
+            cut_wave: vec![0; n],
+            extract_plan: HashMap::new(),
+        });
+    }
+
+    // Kahn's topological wave grouping (preserving manifest index order within every wave)
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut cut_wave: Vec<usize> = vec![0; n];
+    let mut current_wave: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut scheduled = 0usize;
+
+    while !current_wave.is_empty() {
+        let w_idx = waves.len();
+        let mut next_wave: Vec<usize> = Vec::new();
+        for &u in &current_wave {
+            cut_wave[u] = w_idx;
+            scheduled += 1;
+            for &v in &adj[u] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    next_wave.push(v);
+                }
+            }
+        }
+        waves.push(current_wave);
+        next_wave.sort_unstable();
+        current_wave = next_wave;
+    }
+
+    if scheduled < n {
+        // Find exact dependency cycle via DFS on unscheduled nodes for an actionable error message
+        for d in &mut deps_of {
+            d.sort_unstable();
+        }
+        let mut state = vec![0u8; n]; // 0=unvisited, 1=visiting, 2=done
+        let mut stack: Vec<usize> = Vec::new();
+
+        fn find_cycle(
+            u: usize,
+            deps_of: &[Vec<usize>],
+            in_degree: &[usize],
+            state: &mut [u8],
+            stack: &mut Vec<usize>,
+        ) -> Option<Vec<usize>> {
+            state[u] = 1;
+            stack.push(u);
+            for &v in &deps_of[u] {
+                if in_degree[v] == 0 {
+                    continue;
+                }
+                if state[v] == 1 {
+                    let pos = stack.iter().position(|&x| x == v).unwrap();
+                    let mut cyc = stack[pos..].to_vec();
+                    cyc.push(v);
+                    return Some(cyc);
+                }
+                if state[v] == 0 {
+                    if let Some(cyc) = find_cycle(v, deps_of, in_degree, state, stack) {
+                        return Some(cyc);
+                    }
+                }
+            }
+            stack.pop();
+            state[u] = 2;
+            None
+        }
+
+        let mut cycle_str = String::new();
+        for i in 0..n {
+            if in_degree[i] > 0 && state[i] == 0 {
+                if let Some(cyc) = find_cycle(i, &deps_of, &in_degree, &mut state, &mut stack) {
+                    let names: Vec<&str> = cyc.iter().map(|&idx| cuts[idx].id.as_str()).collect();
+                    cycle_str = names.join(" -> ");
+                    break;
+                }
+            }
+        }
+        return Err(format!("Manifest cut dependency cycle detected: {}", cycle_str));
+    }
+
+    // Group frame extraction requests by (target_idx, frame_idx) and track max consumer wave for GC
+    let mut grouped: BTreeMap<usize, BTreeMap<usize, BTreeMap<String, usize>>> = BTreeMap::new();
+    for (target_idx, frame_idx, ref_key, consumer_idx) in raw_extracts {
+        let consumer_wave = cut_wave[consumer_idx];
+        let entry = grouped
+            .entry(target_idx)
+            .or_default()
+            .entry(frame_idx)
+            .or_default()
+            .entry(ref_key)
+            .or_insert(0);
+        if consumer_wave > *entry {
+            *entry = consumer_wave;
+        }
+    }
+
+    let mut extract_plan: HashMap<usize, Vec<ChainExtractGroup>> = HashMap::new();
+    for (target_idx, by_frame) in grouped {
+        let mut groups = Vec::with_capacity(by_frame.len());
+        for (frame_idx, aliases_map) in by_frame {
+            let aliases: Vec<(String, usize)> = aliases_map.into_iter().collect();
+            groups.push(ChainExtractGroup { frame_idx, aliases });
+        }
+        extract_plan.insert(target_idx, groups);
+    }
+
+    Ok(ManifestWavePlan {
+        waves,
+        cut_wave,
+        extract_plan,
+    })
+}
+
+/// Materialize `CutRequest`s for one wave: replace `cut:<id>:master` in video fields with
+/// the finalized master MP4 path while preserving virtual `cut:...` image refs for in-RAM lookup.
+fn materialize_wave_cuts(
+    cuts: &[CutRequest],
+    wave_indices: &[usize],
+    chain_store: &ChainedFrameStore,
+) -> Result<Vec<CutRequest>, String> {
+    let mut out = Vec::with_capacity(wave_indices.len());
+    for &idx in wave_indices {
+        let mut c = cuts[idx].clone();
+        if let Some(ref gv) = c.guide_video {
+            if let Some(cref) = parse_cut_ref(gv)? {
+                if cref.selector != ChainSelector::Master {
+                    return Err(format!(
+                        "cut '{}': guide_video only accepts ':master' selector, got '{}'",
+                        c.id, gv
+                    ));
+                }
+                c.guide_video = Some(chain_store.get_master(&cref.cut_id)?);
+            }
+        }
+        for rv in &mut c.ref_videos {
+            if let Some(cref) = parse_cut_ref(rv)? {
+                if cref.selector != ChainSelector::Master {
+                    return Err(format!(
+                        "cut '{}': ref_videos only accepts ':master' selector, got '{}'",
+                        c.id, rv
+                    ));
+                }
+                *rv = chain_store.get_master(&cref.cut_id)?;
+            }
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
 fn read_f32_bin(path: &str) -> Result<Vec<f32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {}", path, e))?;
     if bytes.len() % 4 != 0 {
@@ -765,8 +1249,10 @@ fn prepare_cut_media(
     video_vae_path: &str,
     cache: &mut ConditionCache,
     req: &CutRequest,
+    chain_store: Option<&ChainedFrameStore>,
 ) -> Result<MediaPreparedCut, String> {
     validate_cut(req)?;
+    let chain_hashes = chain_store.map(|s| s.hashes());
     let (frame_count, latent_t, audio_t) = temporal_shape(req.frames, req.fps);
     let lat_h = req.height / 16;
     let lat_w = req.width / 16;
@@ -807,7 +1293,22 @@ fn prepare_cut_media(
         // 1. Reference images (up to 9)
         for img_path in &req.ref_images {
             pic_idx += 1;
-            let (orig_w, orig_h) = probe_image_size(img_path)?;
+            let chained_frame = if img_path.starts_with("cut:") {
+                Some(
+                    chain_store
+                        .and_then(|s| s.get_frame(img_path))
+                        .ok_or_else(|| {
+                            format!("missing chained frame for ref_image '{}'", img_path)
+                        })?,
+                )
+            } else {
+                None
+            };
+            let (orig_w, orig_h) = if let Some(cf) = chained_frame {
+                (cf.width, cf.height)
+            } else {
+                probe_image_size(img_path)?
+            };
             let scale = if req.ref_image_size == "max" {
                 (REF_IMAGE_SHORT_EDGE / orig_w.min(orig_h) as f64).min(1.0)
             } else {
@@ -822,11 +1323,35 @@ fn prepare_cut_media(
             let (latent, rgb) = if let Some(hit) = cache.ref_images.get(&key) {
                 hit.clone()
             } else {
-                let (rgb, rw, rh) = load_image_rgb_f32(img_path, Some(tw), Some(th), false)?;
-                let disk_key = req
-                    .cond_cache_dir
-                    .as_deref()
-                    .and_then(|_| cond_cache::media_latent_cache_key(video_vae_path, img_path, "refimg", rw, rh, 0).ok());
+                let (rgb, rw, rh) = if let Some(cf) = chained_frame {
+                    if cf.width == tw && cf.height == th {
+                        (cf.rgb_hwc.clone(), tw, th)
+                    } else {
+                        let resized = resize_rgb_f32_lanczos(
+                            &cf.rgb_hwc,
+                            cf.width,
+                            cf.height,
+                            tw,
+                            th,
+                            false,
+                        )?;
+                        (resized, tw, th)
+                    }
+                } else {
+                    load_image_rgb_f32(img_path, Some(tw), Some(th), false)?
+                };
+                let disk_key = req.cond_cache_dir.as_deref().and_then(|_| {
+                    cond_cache::media_latent_cache_key(
+                        video_vae_path,
+                        img_path,
+                        "refimg",
+                        rw,
+                        rh,
+                        0,
+                        chain_hashes,
+                    )
+                    .ok()
+                });
                 let lat = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
                     if let Some((z, zt, zh, zw)) = cond_cache::load_media_latent_cache(dir, dk) {
                         if (zt, zh, zw) == (1, rh / 16, rw / 16) {
@@ -959,10 +1484,18 @@ fn prepare_cut_media(
             }
 
             if vvae.is_some() || req.cond_cache_dir.is_some() {
-                let disk_key = req
-                    .cond_cache_dir
-                    .as_deref()
-                    .and_then(|_| cond_cache::media_latent_cache_key(video_vae_path, vid_path, "refvid", cw, ch, (n << 8) | req.fps).ok());
+                let disk_key = req.cond_cache_dir.as_deref().and_then(|_| {
+                    cond_cache::media_latent_cache_key(
+                        video_vae_path,
+                        vid_path,
+                        "refvid",
+                        cw,
+                        ch,
+                        (n << 8) | req.fps,
+                        chain_hashes,
+                    )
+                    .ok()
+                });
                 let cached_vid = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
                     cond_cache::load_media_latent_cache(dir, dk)
                 } else {
@@ -1031,8 +1564,26 @@ fn prepare_cut_media(
         if let Some(hit) = cache.keyframes.get(&key) {
             return Ok(hit.clone());
         }
-        let (rgb, rw, rh) =
-            load_image_rgb_f32(path, Some(req.width), Some(req.height), cover_crop)?;
+        let (rgb, rw, rh) = if path.starts_with("cut:") {
+            let cf = chain_store
+                .and_then(|s| s.get_frame(path))
+                .ok_or_else(|| format!("missing chained frame for keyframe '{}'", path))?;
+            if cf.width == req.width && cf.height == req.height {
+                (cf.rgb_hwc.clone(), req.width, req.height)
+            } else {
+                let resized = resize_rgb_f32_lanczos(
+                    &cf.rgb_hwc,
+                    cf.width,
+                    cf.height,
+                    req.width,
+                    req.height,
+                    cover_crop,
+                )?;
+                (resized, req.width, req.height)
+            }
+        } else {
+            load_image_rgb_f32(path, Some(req.width), Some(req.height), cover_crop)?
+        };
         let disk_key = req.cond_cache_dir.as_deref().and_then(|_| {
             cond_cache::media_latent_cache_key(
                 video_vae_path,
@@ -1041,6 +1592,7 @@ fn prepare_cut_media(
                 rw,
                 rh,
                 cover_crop as usize,
+                chain_hashes,
             )
             .ok()
         });
@@ -2586,10 +3138,12 @@ fn decode_and_export_cut(
     vvae: &VideoVae,
     avae: &AudioVae,
     samp: &SampledCut,
-) -> Result<(), String> {
+    extract_groups: &[ChainExtractGroup],
+    save_chain_frames: bool,
+) -> Result<(Vec<ChainedFrame>, Option<String>), String> {
     let req = &samp.req;
     if req.skip_decode {
-        return Ok(());
+        return Ok((Vec::new(), None));
     }
     let out_prefix = PathBuf::from(&req.out_prefix);
     if let Some(parent) = out_prefix.parent() {
@@ -2708,7 +3262,41 @@ fn decode_and_export_cut(
         master_path,
         t_enc.elapsed().as_secs_f64()
     );
-    Ok(())
+
+    let mut extracted = Vec::with_capacity(extract_groups.len());
+    for group in extract_groups {
+        if group.frame_idx >= out_t {
+            return Err(format!(
+                "cut '{}': requested chain frame {} is outside decoded {} frames",
+                req.id, group.frame_idx, out_t
+            ));
+        }
+        let frame = extract_frame_chw_to_hwc(&vid_tchw, group.frame_idx, out_h, out_w);
+        if save_chain_frames {
+            let png_path =
+                PathBuf::from(format!("{}_chain_f{}.png", req.out_prefix, group.frame_idx));
+            write_png_from_rgb_f32(&png_path, &frame.rgb_hwc, frame.width, frame.height)?;
+            println!(
+                "  [{}] Saved chain frame {} -> {:?} (sha256={}...)",
+                req.id,
+                group.frame_idx,
+                png_path,
+                &frame.sha256_hex[..12]
+            );
+        } else {
+            println!(
+                "  [{}] Extracted chain frame {} ({}x{}, sha256={}...)",
+                req.id,
+                group.frame_idx,
+                frame.width,
+                frame.height,
+                &frame.sha256_hex[..12]
+            );
+        }
+        extracted.push(frame);
+    }
+
+    Ok((extracted, Some(master_path.to_string_lossy().to_string())))
 }
 
 /// Execute a batch of 1 or more cuts with optimal RTX 5090 3-phase orchestration:
@@ -2818,6 +3406,35 @@ pub fn run_cuts_with_cache(
     cuts: &[CutRequest],
     keep_resident: bool,
 ) -> Result<(), String> {
+    run_cuts_with_cache_inner(
+        ctx,
+        ring,
+        dit_cache,
+        models,
+        loras,
+        cuts,
+        keep_resident,
+        None,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cuts_with_cache_inner(
+    ctx: &GpuContext,
+    ring: &mut PinnedRingLoader,
+    dit_cache: &mut Option<PersistentDitCache>,
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    cuts: &[CutRequest],
+    keep_resident: bool,
+    mut chain_store: Option<&mut ChainedFrameStore>,
+    wave_extract_reqs: Option<&HashMap<usize, Vec<ChainExtractGroup>>>,
+    wave_orig_indices: Option<&[usize]>,
+    save_chain_frames: bool,
+) -> Result<(), String> {
     if cuts.is_empty() {
         return Err("No cuts specified".to_string());
     }
@@ -2861,7 +3478,8 @@ pub fn run_cuts_with_cache(
         let use_disk_cache = !cut.context_windows && cut.guide_video.is_none();
         if use_disk_cache {
             if let Some(ref cache_dir) = cut.cond_cache_dir {
-                let key = cond_cache::prepared_cut_cache_key(models, cut)?;
+                let chain_hashes = chain_store.as_deref().map(|s| s.hashes());
+                let key = cond_cache::prepared_cut_cache_key(models, cut, chain_hashes)?;
                 if let Some(payload) = cond_cache::load_prepared_cut_cache(cache_dir, &key) {
                     let (cond_video_rows, cond_audio_rows) = build_cond_rows(
                         &payload.keyframes,
@@ -2966,6 +3584,7 @@ pub fn run_cuts_with_cache(
                 &models.video_vae_path,
                 &mut cache,
                 cut,
+                chain_store.as_deref(),
             )?;
             println!(
                 "  [{}] Encoded media (refs={}, keyframes={}) in {:.3}s",
@@ -3221,8 +3840,28 @@ pub fn run_cuts_with_cache(
             if any_vae_int8 { ", INT8-W8A8 ready" } else { ", FP16" },
             t_vdec_l.elapsed().as_secs_f64()
         );
-        for s in &sampled {
-            decode_and_export_cut(ctx, &vvae_dec, &avae_dec, s)?;
+        for (local_idx, s) in sampled.iter().enumerate() {
+            let orig_idx = wave_orig_indices.map(|wi| wi[local_idx]).unwrap_or(local_idx);
+            let extract_groups: &[ChainExtractGroup] = wave_extract_reqs
+                .and_then(|m| m.get(&orig_idx))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let (extracted, master_path_opt) = decode_and_export_cut(
+                ctx,
+                &vvae_dec,
+                &avae_dec,
+                s,
+                extract_groups,
+                save_chain_frames,
+            )?;
+            if let Some(store) = chain_store.as_deref_mut() {
+                if let Some(mp) = master_path_opt {
+                    store.register_master(&s.req.id, mp);
+                }
+                for (group, frame) in extract_groups.iter().zip(extracted.into_iter()) {
+                    store.register_frame(group, frame);
+                }
+            }
         }
         drop(vvae_dec);
         drop(avae_dec);
@@ -3249,11 +3888,98 @@ pub fn run_cuts_with_cache(
     Ok(())
 }
 
-/// Parse a project JSON manifest (`h3rust run-manifest project.json`) for multi-cut warm execution!
-pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), String> {
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("read manifest {}: {}", manifest_path, e))?;
-    let root = json::parse_json(&raw)?;
+/// Multi-wave orchestrator for manifests with `cut:<id>:<selector>` dependencies.
+/// Zero-overhead fast path: manifests with no `cut:` references execute via `run_cuts` identically.
+pub fn run_cuts_waves(
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    cuts: &[CutRequest],
+    device: Option<i32>,
+    save_chain_frames: bool,
+) -> Result<(), String> {
+    if cuts.is_empty() {
+        return Err("No cuts specified".to_string());
+    }
+    // Pre-flight static validation BEFORE CUDA initialization (< 1 ms fail-fast)
+    for cut in cuts {
+        validate_cut(cut)?;
+    }
+    let plan = plan_manifest_waves(cuts)?;
+
+    if plan.waves.len() == 1 {
+        return run_cuts(models, loras, cuts, device);
+    }
+
+    println!(
+        "=== h3rust Chained Manifest | {} cut(s) scheduled into {} topological wave(s) ===",
+        cuts.len(),
+        plan.waves.len()
+    );
+    for (w_idx, w_cuts) in plan.waves.iter().enumerate() {
+        let names: Vec<&str> = w_cuts.iter().map(|&i| cuts[i].id.as_str()).collect();
+        println!("  Wave {}: [{}]", w_idx, names.join(", "));
+    }
+
+    crate::cuda_mem::check_cancelled("Before wave execution")?;
+
+    let ctx = GpuContext::create(device);
+    let total_vram_gib = ctx.total_vram as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mut ring = if total_vram_gib < 20.0 {
+        PinnedRingLoader::new_compact()
+    } else {
+        PinnedRingLoader::new_rtx5090_default()
+    };
+    let mut dit_cache: Option<PersistentDitCache> = None;
+    let mut chain_store = ChainedFrameStore::default();
+    let t_manifest = Instant::now();
+
+    for (w_idx, wave_indices) in plan.waves.iter().enumerate() {
+        crate::cuda_mem::check_cancelled(&format!("Before Wave {}", w_idx))?;
+        let keep_resident = w_idx + 1 < plan.waves.len();
+        let wave_cuts = materialize_wave_cuts(cuts, wave_indices, &chain_store)?;
+        println!(
+            "--- Wave {}/{}: {} cut(s) (keep_resident={}) ---",
+            w_idx + 1,
+            plan.waves.len(),
+            wave_cuts.len(),
+            keep_resident
+        );
+        run_cuts_with_cache_inner(
+            &ctx,
+            &mut ring,
+            &mut dit_cache,
+            models,
+            loras,
+            &wave_cuts,
+            keep_resident,
+            Some(&mut chain_store),
+            Some(&plan.extract_plan),
+            Some(wave_indices.as_slice()),
+            save_chain_frames,
+        )?;
+        chain_store.gc_after_wave(w_idx);
+    }
+
+    drop(dit_cache);
+    drop(chain_store);
+    println!(
+        "=== CHAINED MANIFEST ({} CUT(S), {} WAVE(S)) COMPLETED IN {:.3}s ===",
+        cuts.len(),
+        plan.waves.len(),
+        t_manifest.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+pub struct ParsedManifest {
+    pub models: ModelPaths,
+    pub loras: Vec<LoraSpec>,
+    pub cuts: Vec<CutRequest>,
+    pub save_chain_frames: bool,
+}
+
+pub fn parse_manifest_json(raw: &str) -> Result<ParsedManifest, String> {
+    let root = json::parse_json(raw)?;
     let obj = root.as_object().ok_or("manifest root must be JSON object")?;
 
     let get_str = |m: &HashMap<String, JsonValue>, k: &str| -> Option<String> {
@@ -3423,7 +4149,17 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
     if let Some(v) = get_bool(obj, "video_vae_int8") { base.video_vae_int8 = v; }
     if let Some(v) = get_str(obj, "cond_cache_dir") { base.cond_cache_dir = Some(v); }
     if let Some(v) = get_bool(obj, "export_preview") { base.export_preview = v; }
+    if let Some(v) = get_usize(obj, "guide_video_frames") { base.guide_video_frames = v; }
+    let save_chain_frames = get_bool(obj, "save_chain_frames").unwrap_or(false);
     let shared_ref_images = get_str_arr(obj, "shared_ref_images");
+    for p in &shared_ref_images {
+        if p.starts_with("cut:") {
+            return Err(format!(
+                "cut reference '{}' is not allowed in 'shared_ref_images' (would create a self-reference/cycle)",
+                p
+            ));
+        }
+    }
 
     let cuts_arr = obj
         .get("cuts")
@@ -3521,16 +4257,52 @@ pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), Stri
                 }
             }
         }
+        c.guide_video = get_str(co, "guide_video");
+        if let Some(v) = get_usize(co, "guide_video_frames") {
+            c.guide_video_frames = v;
+        }
+        if let Some(v) = get_bool(co, "skip_decode") {
+            c.skip_decode = v;
+        }
         c.dialogue_wav = get_str(co, "dialogue_wav");
         c.lock_audio_wav = get_str(co, "lock_audio_wav");
-        c.silence = get_bool(co, "silence")
-            .unwrap_or(c.dialogue_wav.is_none() && c.lock_audio_wav.is_none());
+        c.silence = get_bool(co, "silence").unwrap_or(
+            c.dialogue_wav.is_none() && c.lock_audio_wav.is_none() && c.guide_video.is_none(),
+        );
         c.out_prefix = get_str(co, "out_prefix")
             .unwrap_or_else(|| format!("output/{}", c.id));
         cuts.push(c);
     }
 
-    run_cuts(&models, &loras, &cuts, device)
+    Ok(ParsedManifest {
+        models,
+        loras,
+        cuts,
+        save_chain_frames,
+    })
+}
+
+/// Parse and execute a project JSON manifest (`h3rust run-manifest project.json`) for multi-cut warm execution!
+pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), String> {
+    run_manifest_with_opts(manifest_path, device, false)
+}
+
+/// Parse and execute a project JSON manifest with optional CLI overrides (`--save-chain-frames`).
+pub fn run_manifest_with_opts(
+    manifest_path: &str,
+    device: Option<i32>,
+    cli_save_chain_frames: bool,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read manifest {}: {}", manifest_path, e))?;
+    let parsed = parse_manifest_json(&raw)?;
+    run_cuts_waves(
+        &parsed.models,
+        &parsed.loras,
+        &parsed.cuts,
+        device,
+        parsed.save_chain_frames || cli_save_chain_frames,
+    )
 }
 
 /// Parse `--lora <path>[:strength][:merge]` (Windows drive letters like `D:\...` handled safely!).
@@ -3679,5 +4451,357 @@ mod tests {
         assert!(req.pv_skip_log2 <= -100.0);
         assert!((req.previz_scale - 0.5).abs() < 1e-6);
         assert!(req.video_vae_int8);
+    }
+
+    #[test]
+    fn chain_ref_parser_handles_all_selectors_and_windows_paths() {
+        assert_eq!(
+            parse_cut_ref("cut:cut01:last").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::Last,
+            })
+        );
+        assert_eq!(
+            parse_cut_ref("cut:cut01:first").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::First,
+            })
+        );
+        assert_eq!(
+            parse_cut_ref("cut:cut01:frame:7").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::Frame(7),
+            })
+        );
+        assert_eq!(
+            parse_cut_ref("cut:cut01:frame:-1").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::Frame(-1),
+            })
+        );
+        assert_eq!(
+            parse_cut_ref("cut:cut01:sec:0.30").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::Sec(0.30),
+            })
+        );
+        assert_eq!(
+            parse_cut_ref("cut:cut01:master").unwrap(),
+            Some(ChainRef {
+                cut_id: "cut01".to_string(),
+                selector: ChainSelector::Master,
+            })
+        );
+
+        // Windows drive-letter paths must never be confused with `cut:`
+        assert_eq!(parse_cut_ref(r"C:\frames\a.png").unwrap(), None);
+        assert_eq!(parse_cut_ref(r"D:\a\b.png").unwrap(), None);
+        assert_eq!(parse_cut_ref("relative/cut_01.png").unwrap(), None);
+
+        // Malformed cut references must return Err
+        assert!(parse_cut_ref("cut:").is_err());
+        assert!(parse_cut_ref("cut:a").is_err());
+        assert!(parse_cut_ref("cut::last").is_err());
+        assert!(parse_cut_ref("cut:a:").is_err());
+        assert!(parse_cut_ref("cut:a:sec:-0.5").is_err());
+        assert!(parse_cut_ref("cut:a:sec:nan").is_err());
+        assert!(parse_cut_ref("cut:a:sec:inf").is_err());
+        assert!(parse_cut_ref("cut:a:frame:abc").is_err());
+        assert!(parse_cut_ref("cut:a:unknown").is_err());
+    }
+
+    #[test]
+    fn wave_planner_single_wave_when_no_refs() {
+        let mut c0 = CutRequest::default();
+        c0.id = "cut01".to_string();
+        c0.first_key = Some(r"C:\frames\s1.png".to_string());
+        let mut c1 = CutRequest::default();
+        c1.id = "cut02".to_string();
+        let mut c2 = CutRequest::default();
+        c2.id = "cut03".to_string();
+
+        let plan = plan_manifest_waves(&[c0, c1, c2]).unwrap();
+        assert_eq!(plan.waves, vec![vec![0, 1, 2]]);
+        assert!(plan.extract_plan.is_empty());
+    }
+
+    #[test]
+    fn wave_planner_topological_waves_and_fanout() {
+        let mut c0 = CutRequest::default();
+        c0.id = "cut01".to_string();
+        c0.frames = 124;
+        c0.fps = 24;
+
+        let mut c1 = CutRequest::default();
+        c1.id = "cut02".to_string();
+        c1.frames = 124;
+        c1.first_key = Some("cut:cut01:last".to_string());
+
+        let mut c2 = CutRequest::default();
+        c2.id = "cut03".to_string();
+        c2.frames = 73;
+
+        let mut c3 = CutRequest::default();
+        c3.id = "cut04".to_string();
+        c3.frames = 124;
+        c3.first_key = Some("cut:cut02:last".to_string());
+        c3.ref_images = vec!["cut:cut01:sec:0.30".to_string()];
+
+        let plan = plan_manifest_waves(&[c0, c1, c2, c3]).unwrap();
+        assert_eq!(plan.waves, vec![vec![0, 2], vec![1], vec![3]]);
+        assert_eq!(plan.cut_wave, vec![0, 1, 0, 2]);
+
+        // cut01 must extract frame 7 (round(0.30 * 24) = 7, needed until wave 2) and frame 123 (last, needed until wave 1)
+        let c0_groups = plan.extract_plan.get(&0).unwrap();
+        assert_eq!(c0_groups.len(), 2);
+        assert_eq!(c0_groups[0].frame_idx, 7);
+        assert_eq!(c0_groups[0].aliases, vec![("cut:cut01:sec:0.30".to_string(), 2)]);
+        assert_eq!(c0_groups[1].frame_idx, 123);
+        assert_eq!(c0_groups[1].aliases, vec![("cut:cut01:last".to_string(), 1)]);
+
+        // cut02 extracts frame 123 for wave 2; cut03 and cut04 have no downstream dependents
+        let c1_groups = plan.extract_plan.get(&1).unwrap();
+        assert_eq!(c1_groups.len(), 1);
+        assert_eq!(c1_groups[0].frame_idx, 123);
+        assert_eq!(c1_groups[0].aliases, vec![("cut:cut02:last".to_string(), 2)]);
+        assert!(!plan.extract_plan.contains_key(&2));
+        assert!(!plan.extract_plan.contains_key(&3));
+    }
+
+    #[test]
+    fn wave_planner_rejects_cycles_self_ref_missing_id_and_skip_decode() {
+        // 1) Self-reference A -> A
+        let mut self_cut = CutRequest::default();
+        self_cut.id = "A".to_string();
+        self_cut.first_key = Some("cut:A:last".to_string());
+        let err_self = plan_manifest_waves(&[self_cut]).unwrap_err();
+        assert!(
+            err_self.contains("self-reference"),
+            "expected self-reference error, got: {}",
+            err_self
+        );
+
+        // 2) Cycle A -> B -> A
+        let mut cyc_a = CutRequest::default();
+        cyc_a.id = "A".to_string();
+        cyc_a.first_key = Some("cut:B:last".to_string());
+        let mut cyc_b = CutRequest::default();
+        cyc_b.id = "B".to_string();
+        cyc_b.first_key = Some("cut:A:last".to_string());
+        let err_cyc = plan_manifest_waves(&[cyc_a, cyc_b]).unwrap_err();
+        assert!(
+            err_cyc.contains("A -> B -> A"),
+            "expected cycle path 'A -> B -> A', got: {}",
+            err_cyc
+        );
+
+        // 3) Missing target ID
+        let mut missing = CutRequest::default();
+        missing.id = "cut01".to_string();
+        missing.first_key = Some("cut:ghost:last".to_string());
+        let err_missing = plan_manifest_waves(&[missing]).unwrap_err();
+        assert!(
+            err_missing.contains("unknown cut id 'ghost'"),
+            "expected unknown cut id error, got: {}",
+            err_missing
+        );
+
+        // 4) Reference to target cut with skip_decode = true
+        let mut src_skip = CutRequest::default();
+        src_skip.id = "cut01".to_string();
+        src_skip.skip_decode = true;
+        let mut dst_skip = CutRequest::default();
+        dst_skip.id = "cut02".to_string();
+        dst_skip.first_key = Some("cut:cut01:last".to_string());
+        let err_skip = plan_manifest_waves(&[src_skip, dst_skip]).unwrap_err();
+        assert!(
+            err_skip.contains("skip_decode"),
+            "expected skip_decode error, got: {}",
+            err_skip
+        );
+
+        // 5) Out-of-bounds frame index (frame:999 on 124f cut) rejected pre-GPU
+        let mut src_oob = CutRequest::default();
+        src_oob.id = "cut01".to_string();
+        src_oob.frames = 124;
+        let mut dst_oob = CutRequest::default();
+        dst_oob.id = "cut02".to_string();
+        dst_oob.first_key = Some("cut:cut01:frame:999".to_string());
+        assert!(plan_manifest_waves(&[src_oob, dst_oob]).is_err());
+    }
+
+    #[test]
+    fn extract_frame_chw_to_hwc_exact_layout_and_hash() {
+        // Synthetic [T=2, C=3, H=4, W=4] planar tensor
+        let t = 2usize;
+        let h = 4usize;
+        let w = 4usize;
+        let hw = h * w;
+        let mut vid_tchw = vec![0.0f32; t * 3 * hw];
+        for fi in 0..t {
+            for c in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let val = ((fi * 100 + c * 20 + y * 4 + x) as f32) / 255.0;
+                        vid_tchw[fi * 3 * hw + c * hw + y * w + x] = val;
+                    }
+                }
+            }
+        }
+        // Test clamping as well on one pixel of frame 1
+        let f0_a = extract_frame_chw_to_hwc(&vid_tchw, 0, h, w);
+        let f0_b = extract_frame_chw_to_hwc(&vid_tchw, 0, h, w);
+        let f1 = extract_frame_chw_to_hwc(&vid_tchw, 1, h, w);
+
+        assert_eq!(f0_a.width, w);
+        assert_eq!(f0_a.height, h);
+        assert_eq!(f0_a.rgb_hwc.len(), hw * 3);
+        assert_eq!(f0_a.sha256_hex.len(), 64);
+        assert_eq!(f0_a.sha256_hex, f0_b.sha256_hex);
+        assert_ne!(f0_a.sha256_hex, f1.sha256_hex);
+
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                for c in 0..3 {
+                    let expected0 = ((c * 20 + y * 4 + x) as f32) / 255.0;
+                    assert!((f0_a.rgb_hwc[p * 3 + c] - expected0).abs() < 1e-7);
+                    let expected1 = ((100 + c * 20 + y * 4 + x) as f32) / 255.0;
+                    assert!((f1.rgb_hwc[p * 3 + c] - expected1).abs() < 1e-7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave_planner_validates_master_field_compat_duplicates_and_sec_bounds() {
+        // 1) :master in guide_video is valid and schedules into wave 1
+        let mut c0 = CutRequest::default();
+        c0.id = "cut01".to_string();
+        c0.frames = 124;
+        c0.fps = 24;
+        let mut c1 = CutRequest::default();
+        c1.id = "cut02".to_string();
+        c1.guide_video = Some("cut:cut01:master".to_string());
+        let plan = plan_manifest_waves(&[c0.clone(), c1]).unwrap();
+        assert_eq!(plan.waves, vec![vec![0], vec![1]]);
+        assert!(plan.extract_plan.is_empty());
+
+        // 2) :master in first_key must fail
+        let mut bad_img = CutRequest::default();
+        bad_img.id = "cut02".to_string();
+        bad_img.first_key = Some("cut:cut01:master".to_string());
+        assert!(plan_manifest_waves(&[c0.clone(), bad_img]).is_err());
+
+        // 3) :last in guide_video must fail
+        let mut bad_vid = CutRequest::default();
+        bad_vid.id = "cut02".to_string();
+        bad_vid.guide_video = Some("cut:cut01:last".to_string());
+        assert!(plan_manifest_waves(&[c0.clone(), bad_vid]).is_err());
+
+        // 4) Duplicate cut ID when chaining is used must fail
+        let mut dup = c0.clone();
+        let mut consumer = CutRequest::default();
+        consumer.id = "cut02".to_string();
+        consumer.first_key = Some("cut:cut01:last".to_string());
+        let err_dup = plan_manifest_waves(&[c0.clone(), dup.clone(), consumer]).unwrap_err();
+        assert!(err_dup.contains("duplicate cut id 'cut01'"));
+        dup.id = "cut03".to_string();
+
+        // 5) sec exceeding duration (124 / 24 = 5.166s) must fail
+        let mut bad_sec = CutRequest::default();
+        bad_sec.id = "cut02".to_string();
+        bad_sec.first_key = Some("cut:cut01:sec:9.5".to_string());
+        assert!(plan_manifest_waves(&[c0, bad_sec]).is_err());
+    }
+
+    #[test]
+    fn manifest_parser_supports_guide_video_skip_decode_and_rejects_shared_cut_ref() {
+        let ok_json = r#"{
+            "save_chain_frames": true,
+            "cuts": [
+                {
+                    "id": "cut01",
+                    "frames": 73,
+                    "prompt": "opening",
+                    "out_prefix": "out/s1"
+                },
+                {
+                    "id": "cut02",
+                    "frames": 73,
+                    "guide_video": "cut:cut01:master",
+                    "guide_video_frames": 39,
+                    "skip_decode": true,
+                    "prompt": "continuation",
+                    "out_prefix": "out/s2"
+                }
+            ]
+        }"#;
+        let parsed = parse_manifest_json(ok_json).unwrap();
+        assert!(parsed.save_chain_frames);
+        assert_eq!(parsed.cuts.len(), 2);
+        assert!(parsed.cuts[0].silence);
+        assert!(!parsed.cuts[0].skip_decode);
+        assert_eq!(
+            parsed.cuts[1].guide_video.as_deref(),
+            Some("cut:cut01:master")
+        );
+        assert_eq!(parsed.cuts[1].guide_video_frames, 39);
+        assert!(parsed.cuts[1].skip_decode);
+        // With guide_video present and no explicit silence, silence defaults to false so tail audio passes through
+        assert!(!parsed.cuts[1].silence);
+
+        // shared_ref_images must reject cut: references
+        let bad_shared = r#"{
+            "shared_ref_images": ["cut:cut01:last"],
+            "cuts": [{ "id": "cut01", "prompt": "hi" }]
+        }"#;
+        assert!(parse_manifest_json(bad_shared).is_err());
+    }
+
+    #[test]
+    fn chained_frame_store_gc_and_materialize_master_paths() {
+        let mut store = ChainedFrameStore::default();
+        let frame = extract_frame_chw_to_hwc(&vec![0.5f32; 3 * 4], 0, 2, 2);
+        let expected_hash = frame.sha256_hex.clone();
+        let group = ChainExtractGroup {
+            frame_idx: 0,
+            aliases: vec![
+                ("cut:cut01:first".to_string(), 1),
+                ("cut:cut01:frame:0".to_string(), 2),
+            ],
+        };
+        store.register_frame(&group, frame);
+        store.register_master("cut01", "out/s1_master_10bit444.mp4".to_string());
+
+        assert_eq!(store.hashes().get("cut:cut01:first"), Some(&expected_hash));
+        assert_eq!(store.hashes().get("cut:cut01:frame:0"), Some(&expected_hash));
+
+        let mut c = CutRequest::default();
+        c.id = "cut02".to_string();
+        c.first_key = Some("cut:cut01:first".to_string());
+        c.guide_video = Some("cut:cut01:master".to_string());
+        c.ref_videos = vec!["cut:cut01:master".to_string()];
+
+        let mat = materialize_wave_cuts(&[c], &[0], &store).unwrap();
+        assert_eq!(mat[0].first_key.as_deref(), Some("cut:cut01:first"));
+        assert_eq!(
+            mat[0].guide_video.as_deref(),
+            Some("out/s1_master_10bit444.mp4")
+        );
+        assert_eq!(mat[0].ref_videos, vec!["out/s1_master_10bit444.mp4"]);
+
+        // GC after wave 1 drops cut:cut01:first (last_use=1) but keeps cut:cut01:frame:0 (last_use=2)
+        store.gc_after_wave(1);
+        assert!(store.get_frame("cut:cut01:first").is_none());
+        assert!(store.get_frame("cut:cut01:frame:0").is_some());
+
+        store.gc_after_wave(2);
+        assert!(store.get_frame("cut:cut01:frame:0").is_none());
     }
 }
