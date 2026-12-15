@@ -2260,15 +2260,24 @@ fn handle_extract_frame(stream: &mut TcpStream, pid: &str, req: &HttpRequest, st
 }
 
 fn handle_get_sequence_edit(stream: &mut TcpStream, pid: &str, state: &AppState) {
-    let st = state.store.lock().unwrap();
-    let proj = match st.load_project(pid) {
-        Ok(p) => p,
+    let proj = {
+        let st = state.store.lock().unwrap();
+        match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        }
+    };
+    let store_ro = match ProjectStore::new(&state.cfg.data_dir) {
+        Ok(s) => s,
         Err(e) => {
-            send_error(stream, 404, &e);
+            send_error(stream, 500, &e);
             return;
         }
     };
-    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+    match media::build_sequence_edit_overview(&state.cfg, &store_ro, &proj) {
         Ok(v) => send_json(stream, 200, &v),
         Err(e) => send_error(stream, 500, &e),
     }
@@ -2390,7 +2399,15 @@ fn handle_put_sequence_edit(stream: &mut TcpStream, pid: &str, req: &HttpRequest
         send_error(stream, 500, &e);
         return;
     }
-    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+    drop(st);
+    let store_ro = match ProjectStore::new(&state.cfg.data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    match media::build_sequence_edit_overview(&state.cfg, &store_ro, &proj) {
         Ok(v) => send_json(stream, 200, &v),
         Err(e) => send_error(stream, 500, &e),
     }
@@ -2948,34 +2965,37 @@ fn dir_files_stats(dir: &Path, skip_cancel: bool) -> (usize, u64) {
 }
 
 fn handle_backup_info(stream: &mut TcpStream, pid: &str, state: &AppState) {
-    let st = state.store.lock().unwrap();
-    let proj = match st.load_project(pid) {
-        Ok(p) => p,
-        Err(e) => {
-            send_error(stream, 404, &e);
-            return;
-        }
-    };
-    let adir = match st.assets_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
-    let odir = match st.outputs_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
-    let rdir = match st.renders_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
+    let (proj, adir, odir, rdir) = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        };
+        let adir = match st.assets_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        let odir = match st.outputs_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        let rdir = match st.renders_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        (proj, adir, odir, rdir)
     };
 
     let cut_asset_ids = collect_cut_referenced_asset_ids(&proj);

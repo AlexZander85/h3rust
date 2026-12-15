@@ -1517,11 +1517,12 @@ function renderCuts() {
       c.adopted = checked;
       div.classList.toggle("is-unadopted", !checked);
       try {
-        await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
+        const saved = await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ adopted: checked }),
         });
+        syncCutRevisionFromResponse(c, saved);
         renderCuts();
       } catch (err) {
         c.adopted = !checked;
@@ -2013,15 +2014,25 @@ async function ensureSelectedCutRecord() {
   return created;
 }
 
+function syncCutRevisionFromResponse(cut, saved) {
+  if (!cut || !saved) return;
+  if (typeof saved.revision === "number") {
+    cut.revision = saved.revision;
+  }
+  if (typeof saved.updated_at === "number") {
+    cut.updated_at = saved.updated_at;
+  }
+}
+
 function resolveCutSelectedTake(cut) {
   if (!state.project || !cut || !cut.active_take_id) return null;
   const takes = state.project.takes || [];
-  // A01 + A02: Honor explicit active_take_id strictly belonging to cut.id (no unselected or cut_number fallback)
+  // A01 + A02: Honor explicit active_take_id; allow legacy empty cut_id while rejecting cross-cut mismatches
   return (
     takes.find(
       (t) =>
         t.id === cut.active_take_id &&
-        t.cut_id === cut.id &&
+        (!t.cut_id || t.cut_id === cut.id) &&
         t.status === "done" &&
         (t.video_preview || t.video_master)
     ) || null
@@ -3190,7 +3201,9 @@ function renderMaterialSlots() {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sfx_files: sfxList }),
-          }).catch(() => {});
+          })
+            .then((saved) => syncCutRevisionFromResponse(curCut, saved))
+            .catch(() => {});
         });
         chip.querySelector('[data-act="prompt"]').addEventListener("click", () => {
           if (window.openAssetPromptModal) window.openAssetPromptModal(entry.asset, dispName);
@@ -3202,7 +3215,9 @@ function renderMaterialSlots() {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sfx_files: sfxList }),
-          }).catch(() => {});
+          })
+            .then((saved) => syncCutRevisionFromResponse(curCut, saved))
+            .catch(() => {});
         });
         sfxSlotEl.appendChild(chip);
       });
@@ -3306,11 +3321,12 @@ async function uploadFilesForSlot(slot, files) {
         const sfxName = customName || file.name.replace(/\.[^.]+$/, "");
         if (customName && nameInputEl) nameInputEl.value = "";
         cut.sfx_files.push({ name: sfxName, asset: asset.id, prompt: "" });
-        await api(`/api/projects/${state.project.id}/cuts/${cut.id}`, {
+        const savedSfx = await api(`/api/projects/${state.project.id}/cuts/${cut.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sfx_files: cut.sfx_files }),
         });
+        syncCutRevisionFromResponse(cut, savedSfx);
         showToast(`効果音を追加しました: ${sfxName}`);
         renderMaterialSlots();
         continue;
@@ -5078,7 +5094,7 @@ function bindEvents() {
           const c = (state.project.cuts || []).find((x) => x.id === editingCutDetailsId);
           if (c) {
             c.comment = updated.comment || textVal;
-            if (updated.updated_at) c.updated_at = updated.updated_at;
+            syncCutRevisionFromResponse(c, updated);
           }
           if ($("cdUpdatedAt") && updated.updated_at) $("cdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
           showToast("カットコメントを保存しました");
@@ -7401,7 +7417,7 @@ function bindEvents() {
       const rawEnd = ins.trim_end_sec != null ? ins.trim_end_sec : srcDur;
       const en = Math.max(st + 0.05, Math.min(srcDur, rawEnd));
       const posLabel = ins.position === "opening" ? "OP" : ins.position === "ending" ? "ED" : "間";
-      const disp = ins.name || ins.orig_name || ins.asset_id.slice(0, 8);
+      const disp = ins.name || ins.orig_name || (ins.asset_id || "").slice(0, 8);
       items.push({
         key: `ins:${ins.id}`,
         type: "insert",
@@ -8086,6 +8102,8 @@ function bindEvents() {
       if (!c.adopted) badges.push("採用OFF");
       if (!inRange) badges.push("範囲外");
       if (!c.has_video) badges.push("未生成");
+      if (c.source_warning === "master_missing") badges.push("プレビューのみ");
+      if (c.probe_warning) badges.push("推定尺");
       if (c.duration_sec != null) badges.push(`尺 ${c.duration_sec}s`);
       if (c.width && c.height) badges.push(`${c.width}×${c.height}`);
       if (c.auto_trim_end_sec != null) badges.push(`自動連結終了 ${c.auto_trim_end_sec}s`);
@@ -8217,7 +8235,7 @@ function bindEvents() {
     const vw = Math.max(320, scroller.clientWidth - 48);
     const ideal = Math.max(20, Math.min(150, Math.floor(vw / seqEditState.totalDur)));
     seqEditState.pxPerSec = ideal;
-    $("seqNleZoom").value = ideal;
+    if ($("seqNleZoom")) $("seqNleZoom").value = ideal;
     renderNleTimeline();
   }
 
@@ -8226,8 +8244,17 @@ function bindEvents() {
     $("seqEditModal").classList.add("hidden");
   }
 
+  let seqEditLoading = false;
   async function openSeqEditModal() {
     if (!state.project) return showToast("プロジェクトが選択されていません");
+    if (seqEditLoading) return;
+    seqEditLoading = true;
+    const openBtn = $("btnOpenSeqEdit");
+    const prevBtnText = openBtn ? openBtn.textContent : "";
+    if (openBtn) {
+      openBtn.disabled = true;
+      openBtn.textContent = "⏳ 読込中...";
+    }
     try {
       const ov = await api(`/api/projects/${state.project.id}/sequence-edit`);
       seqEditState.overview = ov;
@@ -8244,15 +8271,47 @@ function bindEvents() {
       }
       seqEditState.inserts = (ov.inserts || []).map((x) => ({ ...x }));
       resetSeqPreviewPlayer();
-      setNleVolume(parseFloat($("seqNleVolume").value) || 1);
+      const volEl = $("seqNleVolume");
+      setNleVolume(volEl ? (parseFloat(volEl.value) || 1) : 1);
       $("seqEditModal").classList.remove("hidden");
       renderSeqEditLists();
       fitNleZoomToViewport();
       if (seqEditState.timeline.length > 0) {
         seekNleGlobal(0, { autoPlay: false });
       }
+      // Browser metadata self-healing: if ffprobe could not inspect an existing insert,
+      // let HTML5 <video> probe its duration/dimensions so it still appears on the timeline.
+      for (const ins of seqEditState.inserts) {
+        if (ins.exists && ins.video_url && !ins.duration_sec) {
+          const pv = document.createElement("video");
+          pv.preload = "metadata";
+          pv.src = ins.video_url;
+          pv.onloadedmetadata = () => {
+            let changed = false;
+            if (Number.isFinite(pv.duration) && pv.duration > 0) {
+              ins.duration_sec = Math.round(pv.duration * 100) / 100;
+              changed = true;
+            }
+            if (pv.videoWidth && pv.videoHeight) {
+              ins.width = pv.videoWidth;
+              ins.height = pv.videoHeight;
+              changed = true;
+            }
+            if (changed && !$("seqEditModal").classList.contains("hidden")) {
+              renderSeqEditLists();
+            }
+          };
+        }
+      }
     } catch (e) {
+      console.error("[SeqEdit] openSeqEditModal failed:", e);
       showToast(`カット編集の読込失敗: ${e.message}`, 5000);
+    } finally {
+      seqEditLoading = false;
+      if (openBtn) {
+        openBtn.disabled = false;
+        openBtn.textContent = prevBtnText;
+      }
     }
   }
 

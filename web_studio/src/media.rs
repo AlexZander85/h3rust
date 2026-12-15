@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub struct VideoProbe {
@@ -19,32 +21,56 @@ pub struct VideoProbe {
     pub pix_fmt: String,
 }
 
-/// A13: Strict video probe that returns Err when ffprobe fails or no video stream exists
-/// (prevents silent dummy fallback / silent audio replacement during sequence rendering).
-pub fn probe_video_strict(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, String> {
-    if !path.is_file() {
-        return Err(format!("動画ファイルが見つかりません: {}", path.display()));
+#[derive(Default)]
+struct StreamParseAcc {
+    codec_type: String,
+    codec_name: String,
+    pix_fmt: String,
+    width: usize,
+    height: usize,
+    fps: Option<f64>,
+    nb_frames: u64,
+    duration: Option<f64>,
+}
+
+fn commit_stream_acc(acc: &mut StreamParseAcc, res: &mut VideoProbe) {
+    if acc.codec_type == "video" {
+        if !res.has_video {
+            res.has_video = true;
+            if res.video_codec.is_empty() && !acc.codec_name.is_empty() {
+                res.video_codec = acc.codec_name.clone();
+            }
+            if res.pix_fmt.is_empty() && !acc.pix_fmt.is_empty() {
+                res.pix_fmt = acc.pix_fmt.clone();
+            }
+            if acc.width > 0 {
+                res.width = acc.width;
+            }
+            if acc.height > 0 {
+                res.height = acc.height;
+            }
+            if let Some(f) = acc.fps {
+                res.fps = f;
+            }
+            if acc.nb_frames > 0 {
+                res.nb_frames = acc.nb_frames;
+            }
+            if let Some(d) = acc.duration {
+                res.duration_sec = d;
+            }
+        }
+    } else if acc.codec_type == "audio" {
+        res.has_audio = true;
+        if res.duration_sec <= 0.0 {
+            if let Some(d) = acc.duration {
+                res.duration_sec = d;
+            }
+        }
     }
-    let out = Command::new(&cfg.ffprobe_exe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,duration:format=duration",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("ffprobe 起動失敗 ({}): {}", cfg.ffprobe_exe.display(), e))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "ffprobe 解析失敗 ({}): {}",
-            path.display(),
-            stderr.trim()
-        ));
-    }
+    *acc = StreamParseAcc::default();
+}
+
+pub(crate) fn parse_ffprobe_output(txt: &str, path: &Path) -> Result<VideoProbe, String> {
     let mut res = VideoProbe {
         width: 0,
         height: 0,
@@ -56,71 +82,117 @@ pub fn probe_video_strict(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, St
         video_codec: String::new(),
         pix_fmt: String::new(),
     };
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut cur_type = String::new();
-    for line in txt.lines() {
-        let Some((k, v)) = line.trim().split_once('=') else {
+    let mut in_stream = false;
+    let mut in_format = false;
+    let mut acc = StreamParseAcc::default();
+    let has_wrappers = txt.lines().any(|l| l.trim() == "[STREAM]" || l.trim() == "[FORMAT]");
+
+    for raw in txt.lines() {
+        let line = raw.trim();
+        if line == "[STREAM]" {
+            if in_stream {
+                commit_stream_acc(&mut acc, &mut res);
+            }
+            in_stream = true;
+            in_format = false;
+            continue;
+        }
+        if line == "[/STREAM]" {
+            if in_stream {
+                commit_stream_acc(&mut acc, &mut res);
+                in_stream = false;
+            }
+            continue;
+        }
+        if line == "[FORMAT]" {
+            if in_stream {
+                commit_stream_acc(&mut acc, &mut res);
+                in_stream = false;
+            }
+            in_format = true;
+            continue;
+        }
+        if line == "[/FORMAT]" {
+            in_format = false;
+            continue;
+        }
+
+        let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        match k {
-            "codec_type" => {
-                cur_type = v.to_string();
-                if v == "video" {
-                    res.has_video = true;
-                } else if v == "audio" {
-                    res.has_audio = true;
-                }
-            }
-            "codec_name" if cur_type == "video" => {
-                if res.video_codec.is_empty() {
-                    res.video_codec = v.to_ascii_lowercase();
-                }
-            }
-            "pix_fmt" if cur_type == "video" => {
-                if res.pix_fmt.is_empty() {
-                    res.pix_fmt = v.to_ascii_lowercase();
-                }
-            }
-            "width" if cur_type == "video" => {
-                if let Ok(n) = v.parse::<usize>() {
-                    if n > 0 {
-                        res.width = n;
-                    }
-                }
-            }
-            "height" if cur_type == "video" => {
-                if let Ok(n) = v.parse::<usize>() {
-                    if n > 0 {
-                        res.height = n;
-                    }
-                }
-            }
-            "r_frame_rate" if cur_type == "video" => {
-                if let Some((a, b)) = v.split_once('/') {
-                    let num = a.parse::<f64>().unwrap_or(24.0);
-                    let den = b.parse::<f64>().unwrap_or(1.0);
-                    if den > 0.0 && num > 0.0 {
-                        res.fps = num / den;
-                    }
-                }
-            }
-            "nb_frames" if cur_type == "video" => {
-                if let Ok(n) = v.parse::<u64>() {
-                    if n > 0 {
-                        res.nb_frames = n;
-                    }
-                }
-            }
-            "duration" => {
+        if has_wrappers && in_format {
+            if k == "duration" {
                 if let Ok(d) = v.parse::<f64>() {
                     if d > 0.0 && d.is_finite() {
                         res.duration_sec = d;
                     }
                 }
             }
+            continue;
+        }
+        // Stream fields (works both with [STREAM] wrappers and wrapperless fallback)
+        if !has_wrappers && k == "codec_name" && !acc.codec_type.is_empty() {
+            commit_stream_acc(&mut acc, &mut res);
+        }
+        match k {
+            "codec_type" => {
+                acc.codec_type = v.to_ascii_lowercase();
+            }
+            "codec_name" => {
+                acc.codec_name = v.to_ascii_lowercase();
+            }
+            "pix_fmt" => {
+                acc.pix_fmt = v.to_ascii_lowercase();
+            }
+            "width" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n > 0 {
+                        acc.width = n;
+                    }
+                }
+            }
+            "height" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n > 0 {
+                        acc.height = n;
+                    }
+                }
+            }
+            "r_frame_rate" => {
+                if let Some((a, b)) = v.split_once('/') {
+                    let num = a.parse::<f64>().unwrap_or(0.0);
+                    let den = b.parse::<f64>().unwrap_or(0.0);
+                    if den > 0.0 && num > 0.0 && num.is_finite() && den.is_finite() {
+                        acc.fps = Some(num / den);
+                    }
+                }
+            }
+            "nb_frames" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    if n > 0 {
+                        acc.nb_frames = n;
+                    }
+                }
+            }
+            "duration" => {
+                if let Ok(d) = v.parse::<f64>() {
+                    if d > 0.0 && d.is_finite() {
+                        if has_wrappers && in_stream {
+                            acc.duration = Some(d);
+                        } else {
+                            acc.duration = Some(d);
+                            res.duration_sec = d;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
+    if in_stream || !acc.codec_type.is_empty() {
+        commit_stream_acc(&mut acc, &mut res);
+    }
+
     if !res.has_video || res.width == 0 || res.height == 0 {
         return Err(format!(
             "有効な映像ストリームが検出できません ({})",
@@ -141,6 +213,69 @@ pub fn probe_video_strict(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, St
         }
     }
     Ok(res)
+}
+
+/// A13: Strict video probe that returns Err when ffprobe fails or no video stream exists
+/// (prevents silent dummy fallback / silent audio replacement during sequence rendering).
+pub fn probe_video_strict(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, String> {
+    if !path.is_file() {
+        return Err(format!("動画ファイルが見つかりません: {}", path.display()));
+    }
+    let out = Command::new(&cfg.ffprobe_exe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,duration:format=duration",
+            "-of",
+            "default=noprint_wrappers=0",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("ffprobe 起動失敗 ({}): {}", cfg.ffprobe_exe.display(), e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ffprobe 解析失敗 ({}): {}",
+            path.display(),
+            stderr.trim()
+        ));
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    parse_ffprobe_output(&txt, path)
+}
+
+/// Cached probe for read-only Cut Editor overview (`build_sequence_edit_overview`).
+/// Keyed by `(path, file_size, mtime_nanos)` so edits/replacements automatically invalidate.
+/// Rendering (`render_cut_sequence_core`) always calls uncached `probe_video_strict`.
+fn probe_video_overview_cached(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, String> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u128), VideoProbe>>> = OnceLock::new();
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("動画ファイル参照失敗 ({}): {}", path.display(), e))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("動画ファイルが見つからないか空です: {}", path.display()));
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), meta.len(), mtime_ns);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let probed = probe_video_strict(cfg, path)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(key, probed.clone());
+    }
+    Ok(probed)
 }
 
 pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
@@ -460,7 +595,6 @@ pub enum CutVideoResolve<'a> {
     Found {
         take: &'a crate::store::TakeRecord,
         video_path: PathBuf,
-        preview_name: String,
         source_kind: &'static str,
         source_file: String,
     },
@@ -507,16 +641,9 @@ pub fn resolve_cut_video_for_sequence_strict<'a>(
     if let Some(ref mp) = take.video_master {
         let p = odir.join(mp);
         if is_non_empty_file(&p) {
-            let pname = take
-                .video_preview
-                .as_ref()
-                .filter(|pp| is_non_empty_file(&odir.join(pp)))
-                .cloned()
-                .unwrap_or_else(|| mp.clone());
             return CutVideoResolve::Found {
                 take,
                 video_path: p,
-                preview_name: pname,
                 source_kind: "master",
                 source_file: mp.clone(),
             };
@@ -532,7 +659,6 @@ pub fn resolve_cut_video_for_sequence_strict<'a>(
             return CutVideoResolve::Found {
                 take,
                 video_path: p2,
-                preview_name: pp.clone(),
                 source_kind: "preview",
                 source_file: pp.clone(),
             };
@@ -543,23 +669,109 @@ pub fn resolve_cut_video_for_sequence_strict<'a>(
     }
 }
 
-fn resolve_cut_video_for_sequence<'a>(
+struct OverviewCutVideo<'a> {
+    take: &'a crate::store::TakeRecord,
+    probe_path: PathBuf,
+    preview_name: String,
+    source_warning: Option<&'static str>,
+}
+
+/// Lenient resolver for Cut Editor UI / read-only overview:
+/// - Honors explicit `cut.active_take_id` (accepting legacy empty `take.cut_id` as well as exact `cut.id`).
+/// - Prefers browser-playable `video_preview` when present (falling back to `video_master`).
+/// - Never hides a playable preview just because `video_master` is missing on disk; instead attaches
+///   a non-blocking `source_warning` so UI preview & trim editing keep working.
+/// Final rendering (`render_cut_sequence_core`) uses `resolve_cut_video_for_sequence_strict`.
+fn resolve_cut_video_for_overview<'a>(
     proj: &'a ProjectData,
     odir: &Path,
     cut: &crate::store::CutRecord,
-) -> Option<(&'a crate::store::TakeRecord, PathBuf, String)> {
-    match resolve_cut_video_for_sequence_strict(proj, odir, cut) {
-        CutVideoResolve::Found {
+) -> Option<OverviewCutVideo<'a>> {
+    let aid = cut.active_take_id.as_deref()?;
+    let take = proj.takes.iter().find(|t| {
+        t.id == aid
+            && t.status == "done"
+            && (t.cut_id.is_empty() || t.cut_id == cut.id)
+    })?;
+    let master_ok = take
+        .video_master
+        .as_ref()
+        .filter(|mp| is_non_empty_file(&odir.join(mp)))
+        .cloned();
+    let preview_ok = take
+        .video_preview
+        .as_ref()
+        .filter(|pp| is_non_empty_file(&odir.join(pp)))
+        .cloned();
+
+    match (master_ok, preview_ok) {
+        (Some(mp), Some(pp)) => Some(OverviewCutVideo {
             take,
-            video_path,
-            preview_name,
-            ..
-        } => Some((take, video_path, preview_name)),
-        _ => None,
+            probe_path: odir.join(&mp),
+            preview_name: pp,
+            source_warning: None,
+        }),
+        (Some(mp), None) => Some(OverviewCutVideo {
+            take,
+            probe_path: odir.join(&mp),
+            preview_name: mp,
+            source_warning: None,
+        }),
+        (None, Some(pp)) => Some(OverviewCutVideo {
+            take,
+            probe_path: odir.join(&pp),
+            preview_name: pp,
+            source_warning: if take.video_master.is_some() {
+                Some("master_missing")
+            } else {
+                None
+            },
+        }),
+        (None, None) => None,
+    }
+}
+
+fn fallback_probe_from_take(take: &crate::store::TakeRecord, proj: &ProjectData) -> VideoProbe {
+    let fps = if take.fps > 0 {
+        take.fps as f64
+    } else {
+        proj.default_fps.max(1) as f64
+    };
+    let frames = if take.aligned_frames > 0 {
+        take.aligned_frames
+    } else {
+        take.frames
+    };
+    let dur = if take.duration_sec > 0.0 && take.duration_sec.is_finite() {
+        take.duration_sec
+    } else if frames > 0 {
+        frames as f64 / fps
+    } else {
+        5.0
+    };
+    VideoProbe {
+        width: if take.width > 0 {
+            take.width
+        } else {
+            proj.default_width.max(64)
+        },
+        height: if take.height > 0 {
+            take.height
+        } else {
+            proj.default_height.max(64)
+        },
+        fps,
+        duration_sec: dur,
+        nb_frames: frames as u64,
+        has_video: true,
+        has_audio: take.audio_wav.is_some(),
+        video_codec: String::new(),
+        pix_fmt: String::new(),
     }
 }
 
 /// Build overview JSON of cuts (with probed video duration + auto-trim hint) and external inserts for sequence editing.
+/// Read/UI path: resilient and non-blocking (never fails the modal on a single cut's probe/master issue).
 pub fn build_sequence_edit_overview(
     cfg: &AppConfig,
     store: &ProjectStore,
@@ -574,20 +786,33 @@ pub fn build_sequence_edit_overview(
         take_id: Option<String>,
         preview_file: Option<String>,
         probe: Option<VideoProbe>,
+        probe_warning: Option<String>,
+        source_warning: Option<&'static str>,
         link_source: Option<crate::store::CutLinkSource>,
         auto_trim_end_sec: Option<f64>,
     }
 
     let mut rows: Vec<CutProbeRow> = Vec::with_capacity(sorted_cuts.len());
     for cut in sorted_cuts {
-        if let Some((take, vpath, preview_name)) = resolve_cut_video_for_sequence(proj, &odir, &cut) {
-            let probe = probe_video_strict(cfg, &vpath)?;
-            let link_source = take.link_source.clone().or_else(|| cut.link_source.clone());
+        if let Some(ov_vid) = resolve_cut_video_for_overview(proj, &odir, &cut) {
+            let link_source = ov_vid
+                .take
+                .link_source
+                .clone()
+                .or_else(|| cut.link_source.clone());
+            // Read/UI path: never hide a playable video or fail HTTP 500 when ffprobe fails;
+            // fall back to TakeRecord metadata and attach non-blocking `probe_warning`.
+            let (probe, probe_warning) = match probe_video_overview_cached(cfg, &ov_vid.probe_path) {
+                Ok(p) => (p, None),
+                Err(err) => (fallback_probe_from_take(ov_vid.take, proj), Some(err)),
+            };
             rows.push(CutProbeRow {
                 cut,
-                take_id: Some(take.id.clone()),
-                preview_file: Some(preview_name),
+                take_id: Some(ov_vid.take.id.clone()),
+                preview_file: Some(ov_vid.preview_name),
                 probe: Some(probe),
+                probe_warning,
+                source_warning: ov_vid.source_warning,
                 link_source,
                 auto_trim_end_sec: None,
             });
@@ -597,6 +822,8 @@ pub fn build_sequence_edit_overview(
                 take_id: None,
                 preview_file: None,
                 probe: None,
+                probe_warning: None,
+                source_warning: None,
                 link_source: None,
                 auto_trim_end_sec: None,
             });
@@ -689,6 +916,12 @@ pub fn build_sequence_edit_overview(
                     .unwrap_or_else(|| "pad".to_string()),
             ),
         );
+        if let Some(pwarn) = r.probe_warning {
+            cm.insert("probe_warning".into(), JsonValue::Str(pwarn));
+        }
+        if let Some(swarn) = r.source_warning {
+            cm.insert("source_warning".into(), JsonValue::Str(swarn.to_string()));
+        }
         cuts_arr.push(JsonValue::from_obj(cm));
     }
 
@@ -707,18 +940,25 @@ pub fn build_sequence_edit_overview(
                 JsonValue::Str(format!("/api/projects/{}/assets/{}", proj.id, ins.asset_id)),
             );
             if exists {
-                let pr = probe_video(cfg, &apath);
-                im.insert(
-                    "duration_sec".into(),
-                    JsonValue::Number((pr.duration_sec * 100.0).round() / 100.0),
-                );
-                im.insert("width".into(), JsonValue::Number(pr.width as f64));
-                im.insert("height".into(), JsonValue::Number(pr.height as f64));
-                im.insert(
-                    "fps".into(),
-                    JsonValue::Number((pr.fps * 100.0).round() / 100.0),
-                );
-                im.insert("has_audio".into(), JsonValue::Bool(pr.has_audio));
+                match probe_video_overview_cached(cfg, &apath) {
+                    Ok(pr) => {
+                        im.insert(
+                            "duration_sec".into(),
+                            JsonValue::Number((pr.duration_sec * 100.0).round() / 100.0),
+                        );
+                        im.insert("width".into(), JsonValue::Number(pr.width as f64));
+                        im.insert("height".into(), JsonValue::Number(pr.height as f64));
+                        im.insert(
+                            "fps".into(),
+                            JsonValue::Number((pr.fps * 100.0).round() / 100.0),
+                        );
+                        im.insert("has_audio".into(), JsonValue::Bool(pr.has_audio));
+                    }
+                    Err(err) => {
+                        im.insert("duration_sec".into(), JsonValue::Null);
+                        im.insert("probe_warning".into(), JsonValue::Str(err));
+                    }
+                }
             } else {
                 im.insert("duration_sec".into(), JsonValue::Null);
             }
@@ -1324,4 +1564,136 @@ fn render_cut_sequence_core(
         }
     }
     Ok(rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CutRecord, ProjectStore, TakeRecord};
+
+    #[test]
+    fn parse_ffprobe_captures_codec_name_before_codec_type() {
+        let sample = "\
+[STREAM]
+codec_name=h264
+codec_type=video
+width=1280
+height=704
+pix_fmt=yuv420p
+r_frame_rate=24/1
+duration=5.041667
+nb_frames=121
+[/STREAM]
+[STREAM]
+codec_name=aac
+codec_type=audio
+r_frame_rate=0/0
+duration=5.041667
+nb_frames=158
+[/STREAM]
+[FORMAT]
+duration=5.041667
+[/FORMAT]
+";
+        let pr = parse_ffprobe_output(sample, Path::new("sample.mp4")).expect("parse ok");
+        assert!(pr.has_video);
+        assert!(pr.has_audio);
+        assert_eq!(pr.video_codec, "h264");
+        assert_eq!(pr.pix_fmt, "yuv420p");
+        assert_eq!(pr.width, 1280);
+        assert_eq!(pr.height, 704);
+        assert!((pr.fps - 24.0).abs() < 0.01);
+        assert!((pr.duration_sec - 5.041667).abs() < 0.001);
+        assert_eq!(pr.nb_frames, 121);
+    }
+
+    #[test]
+    fn sequence_edit_overview_stays_playable_on_probe_failure_and_missing_master() {
+        let tmp = std::env::temp_dir().join(format!(
+            "h3_seq_ov_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = ProjectStore::new(&tmp).unwrap();
+        let mut proj = store.create_project("SeqOverviewTest", 1280, 704, 24).unwrap();
+        let now = now_unix_secs();
+        let mut c1 = CutRecord::new("cut_unprobed_1".into(), 1, "UnprobedCut".into(), now);
+        let mut c2 = CutRecord::new("cut_preview_only_2".into(), 2, "PreviewOnlyCut".into(), now);
+        let c3 = CutRecord::new("cut_empty_3".into(), 3, "EmptyCut".into(), now);
+        let odir = store.outputs_dir(&proj.id).unwrap();
+        fs::create_dir_all(&odir).unwrap();
+
+        // Cut 1: non-empty file where ffprobe fails -> overview MUST still keep has_video=true with fallback metadata + probe_warning
+        let bad_mp4 = odir.join("unprobed_master.mp4");
+        fs::write(&bad_mp4, b"not a real mp4 file").unwrap();
+        let tid1 = "take_unprobed_1".to_string();
+        c1.active_take_id = Some(tid1.clone());
+
+        // Cut 2: video_master missing on disk, but video_preview exists -> overview MUST stay playable with source_warning="master_missing",
+        // while strict render resolution still rejects MissingMasterFile!
+        let prev_mp4 = odir.join("only_preview.mp4");
+        fs::write(&prev_mp4, b"preview bytes").unwrap();
+        let tid2 = "take_preview_only_2".to_string();
+        c2.active_take_id = Some(tid2.clone());
+
+        proj.cuts = vec![c1.clone(), c2.clone(), c3];
+
+        let mut tm1 = JsonValue::obj();
+        tm1.insert("id".into(), JsonValue::Str(tid1));
+        tm1.insert("cut_id".into(), JsonValue::Str(c1.id.clone()));
+        tm1.insert("cut_number".into(), JsonValue::Number(1.0));
+        tm1.insert("cut_name".into(), JsonValue::Str("UnprobedCut".into()));
+        tm1.insert("status".into(), JsonValue::Str("done".into()));
+        tm1.insert("width".into(), JsonValue::Number(1280.0));
+        tm1.insert("height".into(), JsonValue::Number(704.0));
+        tm1.insert("fps".into(), JsonValue::Number(24.0));
+        tm1.insert("aligned_frames".into(), JsonValue::Number(120.0));
+        tm1.insert("video_master".into(), JsonValue::Str("unprobed_master.mp4".into()));
+        proj.takes.push(TakeRecord::from_json(&JsonValue::from_obj(tm1)).unwrap());
+
+        let mut tm2 = JsonValue::obj();
+        tm2.insert("id".into(), JsonValue::Str(tid2));
+        tm2.insert("cut_id".into(), JsonValue::Str(c2.id.clone()));
+        tm2.insert("cut_number".into(), JsonValue::Number(2.0));
+        tm2.insert("cut_name".into(), JsonValue::Str("PreviewOnlyCut".into()));
+        tm2.insert("status".into(), JsonValue::Str("done".into()));
+        tm2.insert("width".into(), JsonValue::Number(1280.0));
+        tm2.insert("height".into(), JsonValue::Number(704.0));
+        tm2.insert("fps".into(), JsonValue::Number(24.0));
+        tm2.insert("duration_sec".into(), JsonValue::Number(4.5));
+        tm2.insert("video_master".into(), JsonValue::Str("missing_master.mp4".into()));
+        tm2.insert("video_preview".into(), JsonValue::Str("only_preview.mp4".into()));
+        proj.takes.push(TakeRecord::from_json(&JsonValue::from_obj(tm2)).unwrap());
+
+        let mut cfg = AppConfig::load();
+        cfg.data_dir = tmp.clone();
+        let ov = build_sequence_edit_overview(&cfg, &store, &proj)
+            .expect("overview must succeed resiliently for UI");
+        let cuts = ov.get("cuts").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(cuts.len(), 3);
+
+        // Cut 1: still playable with fallback duration from aligned_frames/fps (120/24 = 5.0s)
+        assert_eq!(cuts[0].get_bool("has_video"), Some(true));
+        assert!(cuts[0].get_str("video_url").is_some());
+        assert_eq!(cuts[0].get_f64("duration_sec"), Some(5.0));
+        assert!(cuts[0].get_str("probe_warning").is_some());
+
+        // Cut 2: still playable using preview_url + source_warning="master_missing"
+        assert_eq!(cuts[1].get_bool("has_video"), Some(true));
+        assert!(cuts[1].get_str("video_url").unwrap().ends_with("/only_preview.mp4"));
+        assert_eq!(cuts[1].get_str("source_warning"), Some("master_missing"));
+        // Strict render path MUST still reject missing master!
+        assert!(matches!(
+            resolve_cut_video_for_sequence_strict(&proj, &odir, &proj.cuts[1]),
+            CutVideoResolve::MissingMasterFile { .. }
+        ));
+
+        // Cut 3: genuinely empty cut
+        assert_eq!(cuts[2].get_bool("has_video"), Some(false));
+        assert!(cuts[2].get_str("probe_warning").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -5040,7 +5040,12 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
                     m
                 })
                 .unwrap_or_default();
-            match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+            drop(st);
+            let store_ro = match crate::store::ProjectStore::new(&state.cfg.data_dir) {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            match media::build_sequence_edit_overview(&state.cfg, &store_ro, &proj) {
                 Ok(mut v) => {
                     let is_filtered =
                         filter_cid.is_some() || filter_cnum.is_some() || filter_cnums.is_some();
