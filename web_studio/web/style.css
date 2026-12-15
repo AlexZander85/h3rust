@@ -412,13 +412,44 @@ body {
 
 .workspace {
   display: grid;
-  grid-template-columns: 280px minmax(460px, 1.15fr) minmax(420px, 1fr);
-  gap: 12px;
+  grid-template-columns: var(--pane-left-w, 280px) 8px minmax(420px, 1fr) 8px var(--pane-right-w, 460px);
+  gap: 6px;
   padding: 12px;
   align-items: start;
 }
+.pane-splitter {
+  align-self: stretch;
+  min-height: calc(100vh - 88px);
+  cursor: col-resize;
+  border-radius: 4px;
+  background: transparent;
+  position: relative;
+  user-select: none;
+  touch-action: none;
+  transition: background 0.15s ease;
+}
+.pane-splitter::after {
+  content: "";
+  position: absolute;
+  top: 24px;
+  bottom: 24px;
+  left: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: rgba(148, 163, 184, 0.22);
+  transition: background 0.15s ease;
+}
+.pane-splitter:hover::after,
+.pane-splitter.dragging::after {
+  background: var(--accent);
+}
+.pane-splitter:hover,
+.pane-splitter.dragging {
+  background: rgba(91, 140, 255, 0.12);
+}
 @media (max-width: 1280px) {
-  .workspace { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: 1fr; gap: 12px; }
+  .pane-splitter { display: none; }
 }
 
 .panel { display: flex; flex-direction: column; gap: 12px; }
@@ -993,13 +1024,24 @@ input:focus, select:focus, textarea:focus {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
-  max-width: 92vw;
-  max-height: 92vh;
-  min-width: 320px;
+  max-width: 98vw;
+  max-height: 96vh;
+  min-width: 340px;
+  min-height: 220px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  resize: both;
+  position: relative;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+.modal-dialog .app-dialog-body,
+.modal-dialog .modal-form-body,
+.modal-dialog .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
 }
 .modal-head {
   display: flex;
@@ -1167,16 +1209,201 @@ input:focus, select:focus, textarea:focus {
 
 /* Unified Confirm / Input Dialog Modal */
 .modal-app-dialog {
-  width: min(460px, 92vw);
+  width: min(520px, 92vw);
 }
 .modal-backup {
-  width: min(520px, 94vw);
+  width: min(600px, 94vw);
 }
 .modal-details {
-  width: min(540px, 94vw);
+  width: min(920px, 94vw);
+  height: min(84vh, 840px);
 }
 .modal-details-wide {
-  width: min(640px, 95vw);
+  width: min(1140px, 95vw);
+  height: min(88vh, 940px);
+}
+.pd-tab-fill {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.pd-fill-field {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pd-tall-textarea {
+  flex: 1 1 auto;
+  min-height: 360px;
+  font-family: Consolas, "Yu Gothic UI", monospace;
+  line-height: 1.6;
+}
+.pd-tall-preview {
+  flex: 1 1 auto;
+  min-height: 360px;
+  max-height: none !important;
+  overflow-y: auto;
+}
+.hist-log-box-tall {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.hist-entry-list-tall {
+  flex: 1 1 auto;
+  min-height: 220px;
+  max-height: none !important;
+  overflow-y: auto;
+}
+
+/* Center Generator Mode Tabs (Standard vs Context Windows Long Clip) */
+.gen-mode-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+.gen-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.gen-mode-tab:hover {
+  color: var(--text);
+  border-color: #4a597a;
+}
+.gen-mode-tab.active {
+  background: rgba(91, 140, 255, 0.2);
+  color: #e4edff;
+  border-color: var(--accent);
+}
+.cw-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.cw-win-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.cw-windows-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+.cw-win-card {
+  background: rgba(12, 16, 24, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+}
+.cw-win-card.drag-over {
+  border-color: #38c985;
+  background: rgba(56, 201, 133, 0.08);
+}
+.cw-win-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.cw-win-media-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+@media (max-width: 720px) {
+  .cw-win-media-row { grid-template-columns: 1fr; }
+}
+.cw-win-slot {
+  border: 1px dashed rgba(56, 201, 133, 0.45);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: rgba(16, 22, 32, 0.55);
+}
+.cw-win-slot.drag-over {
+  border-color: #38c985;
+  background: rgba(56, 201, 133, 0.14);
+}
+.cw-win-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.cw-win-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-height: 22px;
+}
+.cw-win-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  max-width: 100%;
+}
+.cw-win-chip img {
+  width: 22px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 3px;
+}
+.cw-win-chip .chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 130px;
+}
+
+/* Upload Corrected Video Drop Zone in History Pane */
+.upload-take-dropzone {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 9px;
+  margin-bottom: 8px;
+  border: 1px dashed rgba(56, 201, 133, 0.55);
+  border-radius: 7px;
+  background: rgba(56, 201, 133, 0.06);
+  font-size: 11.5px;
+  color: #a9e6c7;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.upload-take-dropzone.drag-over {
+  background: rgba(56, 201, 133, 0.18);
+  border-color: #4ee29c;
 }
 .details-meta-row {
   display: flex;

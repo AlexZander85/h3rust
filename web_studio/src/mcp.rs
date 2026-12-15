@@ -655,6 +655,7 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
         "cancel_generation" => tool_cancel_generation(state, args),
         "list_takes" => tool_list_takes(state, sid, args),
         "select_take" => tool_select_take(state, sid, args),
+        "upload_take_video" => tool_upload_take_video(state, sid, args),
         "delete_takes" => tool_delete_takes(state, sid, args),
         "download_media" => tool_download_media(state, sid, args),
         "sequence_edit" => tool_sequence_edit(state, sid, args),
@@ -3427,6 +3428,13 @@ fn apply_top_level_model_lora_args(sm: &mut BTreeMap<String, JsonValue>, args: &
             cur_mp.insert("cw_prompts".into(), v.clone());
         }
     }
+    if let Some(v) = args.get("cw_windows") {
+        if v.is_null() {
+            cur_mp.remove("cw_windows");
+        } else if v.as_array().is_some() {
+            cur_mp.insert("cw_windows".into(), v.clone());
+        }
+    }
     if let Some(v) = args.get("guide_video_take_id") {
         if v.is_null() || v.as_str().map(str::trim).unwrap_or("").is_empty() {
             cur_mp.remove("guide_video_take_id");
@@ -4575,6 +4583,115 @@ fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     m.insert("count".into(), JsonValue::Number(arr.len() as f64));
     m.insert("takes".into(), JsonValue::Array(arr));
     tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_upload_take_video(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let cut_id_opt = args.get_str("cut_id").filter(|s| !s.trim().is_empty());
+    let cut_num_opt = match args.get("cut_number") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n as i32),
+            None => return tool_err("cut_number must be an integer"),
+        },
+    };
+    let expected_rev = match args.get("expected_revision") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => return tool_err("expected_revision must be a non-negative integer"),
+        },
+    };
+    let adopt = args.get_bool("adopt").unwrap_or(true);
+    let note_opt = args.get_str("note").filter(|s| !s.trim().is_empty());
+
+    let mut tmp_file: Option<PathBuf> = None;
+    let (src_path, orig_filename) = if let Some(fp) = args.get_str("file_path").filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(fp);
+        if !p.is_file() {
+            return tool_err(format!("file_path not found: {}", fp));
+        }
+        let fname = args
+            .get_str("filename")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .unwrap_or_else(|| "uploaded.mp4".to_string());
+        (p, fname)
+    } else if let Some(b64) = args.get_str("data_base64").filter(|s| !s.trim().is_empty()) {
+        let bytes = match enhancer::base64_decode(b64) {
+            Ok(b) => b,
+            Err(e) => return tool_err(format!("invalid data_base64: {}", e)),
+        };
+        let fname = args
+            .get_str("filename")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("uploaded.mp4")
+            .to_string();
+        let tp = std::env::temp_dir().join(format!("{}.upload", make_unique_id("mcpup")));
+        if let Err(e) = fs::write(&tp, &bytes) {
+            return tool_err(format!("write temp upload: {}", e));
+        }
+        tmp_file = Some(tp.clone());
+        (tp, fname)
+    } else {
+        return tool_err("file_path or data_base64 is required");
+    };
+
+    let res = crate::create_uploaded_take_for_cut(
+        state,
+        &pid,
+        cut_id_opt,
+        cut_num_opt,
+        &src_path,
+        &orig_filename,
+        adopt,
+        note_opt,
+        expected_rev,
+    );
+    if let Some(tp) = tmp_file {
+        let _ = fs::remove_file(tp);
+    }
+    match res {
+        Ok(up) => {
+            state.mcp.update_session(sid, |s| {
+                s.selected_project_id = Some(pid.clone());
+                s.selected_cut_id = Some(up.cut.id.clone());
+            });
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("project_id".into(), JsonValue::Str(pid.clone()));
+            m.insert("cut_id".into(), JsonValue::Str(up.cut.id));
+            m.insert("cut_number".into(), JsonValue::Number(up.cut.number as f64));
+            m.insert("take_id".into(), JsonValue::Str(up.take.id));
+            m.insert("adopted".into(), JsonValue::Bool(up.adopted));
+            m.insert("source".into(), JsonValue::Str("uploaded".to_string()));
+            m.insert("width".into(), JsonValue::Number(up.take.width as f64));
+            m.insert("height".into(), JsonValue::Number(up.take.height as f64));
+            m.insert("fps".into(), JsonValue::Number(up.take.fps as f64));
+            m.insert("frames".into(), JsonValue::Number(up.take.frames as f64));
+            m.insert("duration_sec".into(), JsonValue::Number(up.take.duration_sec));
+            if let Some(ref pv) = up.take.video_preview {
+                m.insert(
+                    "video_url".into(),
+                    JsonValue::Str(format!("/api/projects/{}/outputs/{}", pid, pv)),
+                );
+            }
+            m.insert("cut_revision".into(), JsonValue::Number(up.cut.revision as f64));
+            m.insert("project_revision".into(), JsonValue::Number(up.project_revision as f64));
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        Err((409, msg)) => {
+            let mut m = JsonValue::obj();
+            m.insert("error".into(), JsonValue::Str("conflict".to_string()));
+            m.insert("message".into(), JsonValue::Str(msg));
+            tool_result(JsonValue::from_obj(m), true)
+        }
+        Err((_, msg)) => tool_err(msg),
+    }
 }
 
 fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
@@ -5876,6 +5993,20 @@ pub fn tools_manifest() -> JsonValue {
                 ("cw_carry", prop("integer", "Sequential carry anchor frames, 17k+5 (default 22).")),
                 ("cw_seq_steps", prop("integer", "Sequential carry steps before joint pyramid fusion (null = auto).")),
                 ("cw_prompts", prop_str_array("Optional per-window prompts [W0, W1, ...] for context_windows.")),
+                ("cw_windows", {
+                    let mut ip = JsonValue::obj();
+                    ip.insert("prompt".into(), prop("string", "Per-window prompt."));
+                    ip.insert("ref_images".into(), prop_str_array("Asset IDs of reference images for this window (max 9)."));
+                    ip.insert("ref_videos".into(), prop_str_array("Asset IDs of reference videos for this window (max 3)."));
+                    let mut item = JsonValue::obj();
+                    item.insert("type".into(), JsonValue::Str("object".into()));
+                    item.insert("properties".into(), JsonValue::from_obj(ip));
+                    let mut m = JsonValue::obj();
+                    m.insert("type".into(), JsonValue::Str("array".into()));
+                    m.insert("items".into(), JsonValue::from_obj(item));
+                    m.insert("description".into(), JsonValue::Str("Per-window overrides [W0, W1, ...] for context_windows (prompt, ref_images, ref_videos).".into()));
+                    JsonValue::from_obj(m)
+                }),
                 ("guide_video_take_id", prop("string", "Optional completed take ID whose tail frames + audio serve as frame-0 continuation anchor (null to clear).")),
                 ("guide_video_frames", prop("integer", "Tail frame count for guide_video_take_id (default 22 = 17*1+5).")),
                 ("manual_params", manual_params_schema),
@@ -6018,6 +6149,22 @@ pub fn tools_manifest() -> JsonValue {
                 ("restore_settings", prop("boolean", "Overwrite the cut's saved generation settings and materials with this take's historical parameters (default false).")),
             ],
             &["take_id"],
+        ),
+        tool_def(
+            "upload_take_video",
+            "Upload an externally corrected video as a completed take for a cut and optionally adopt it for playback and sequence rendering.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Target cut ID.")),
+                ("cut_number", prop("integer", "Target cut number (alternative to cut_id).")),
+                ("file_path", prop("string", "Local path to video file (MP4/MOV/MKV/WEBM).")),
+                ("data_base64", prop("string", "Base64-encoded video bytes (alternative to file_path).")),
+                ("filename", prop("string", "Original filename (e.g. 'cut01_fixed.mp4').")),
+                ("adopt", prop("boolean", "Adopt as cut's active take (default true).")),
+                ("note", prop("string", "Short label shown in take history.")),
+                ("expected_revision", prop("integer", "Optimistic concurrency check against cut revision.")),
+            ],
+            &[],
         ),
         tool_def(
             "delete_takes",
@@ -6631,6 +6778,60 @@ mod tests {
         ).unwrap();
         assert!(plan_on.args.iter().any(|a| a == "--context-windows"));
         assert!(plan_on.summary.contains("CW 3窓"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cw_windows_per_window_config_and_upload_take_manifest() {
+        // 1. Verify upload_take_video and cw_windows appear cleanly in manifest
+        let manifest = tools_manifest();
+        let tools = manifest.as_array().unwrap();
+        assert!(tools.iter().any(|t| t.get_str("name") == Some("upload_take_video")));
+        let cfg_tool = tools
+            .iter()
+            .find(|t| t.get_str("name") == Some("configure_cut"))
+            .unwrap();
+        let props = cfg_tool.get("inputSchema").unwrap().get("properties").unwrap();
+        assert!(props.get("cw_windows").is_some());
+
+        // 2. Verify cw_windows triggers ref2va auto-selection & emits --cw-config
+        let mut cfg = crate::config::AppConfig::load();
+        cfg.models_dir = Some(PathBuf::from("C:\\fake_models"));
+        let inv = ModelInventory {
+            models_dir: Some("C:\\fake_models".into()),
+            has_ref2va_int8: true,
+            has_ref2va_w6a8: false,
+            has_fl2va_int8: true,
+            has_fl2va_w6a8: false,
+            diffusion_files: vec![],
+            lora_files: vec![],
+            ref2v_turbo_4step: Some("C:\\fake_models\\loras\\ref2v_turbo_4step.safetensors".into()),
+            ref2v_turbo_8step: Some("C:\\fake_models\\loras\\ref2v_turbo_8step.safetensors".into()),
+            fl2v_turbo_4step: None,
+            fl2v_turbo_8step: None,
+        };
+        let tmp_dir = std::env::temp_dir().join(format!("h3_cwwin_test_{}", now_unix_secs()));
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = store.create_project("CwWinTest", 1280, 704, 24).unwrap();
+        let (img_meta, _) = store.store_asset(&mut proj, "ref_image", "char.png", b"fake-png").unwrap();
+
+        let body_json = format!(
+            r#"{{"frames": 379, "priority": "max_quality", "manual_params": {{"context_windows": "on", "cw_windows": [{{"prompt": "W0", "ref_images": ["{}"]}}, {{"prompt": "W1"}}]}}}}"#,
+            img_meta.id
+        );
+        let body = json::parse_json(&body_json).unwrap();
+        let take = build_take_from_body(&body, &proj.cuts[0]);
+        let out_prefix = store.outputs_dir(&proj.id).unwrap().join("take_test");
+        let plan = resolve_generation_plan(
+            &cfg, &inv, &proj, &store, &take, Path::new("p.txt"), &out_prefix, Path::new("c"), false,
+        ).unwrap();
+        assert_eq!(plan.model, "ref2va");
+        assert!(plan.args.iter().any(|a| a == "--cw-config"));
+        let cfg_file = PathBuf::from(format!("{}_cw_config.json", out_prefix.to_string_lossy()));
+        assert!(cfg_file.is_file());
+        let written = fs::read_to_string(&cfg_file).unwrap();
+        assert!(written.contains("W0"));
+        assert!(written.contains("W1"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

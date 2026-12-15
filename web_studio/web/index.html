@@ -132,6 +132,9 @@
       </section>
     </aside>
 
+    <!-- Left-Center Resizable Splitter -->
+    <div id="splitterLeft" class="pane-splitter" title="ドラッグで左ペインの幅を変更（ダブルクリックでリセット）"></div>
+
     <!-- Center Column: Generator Form -->
     <section class="panel panel-center">
       <section class="card">
@@ -141,6 +144,14 @@
             <button id="btnResetForm" class="btn btn-sm" data-i18n="btn_reset_form">入力をリセット</button>
           </div>
         </div>
+
+        <!-- Separate Mode Tabs: Standard Cut vs Context Windows Long Clip -->
+        <div class="gen-mode-tabs">
+          <button type="button" class="gen-mode-tab active" data-gen-tab="standard" data-i18n="gen_tab_standard">🎞 通常生成</button>
+          <button type="button" class="gen-mode-tab" data-gen-tab="cw"><span data-i18n="gen_tab_cw">🪟 Context Windows 長尺</span> <span id="genTabCwBadge" class="badge badge-muted">OFF</span></button>
+        </div>
+
+        <div id="genTabStandard">
 
         <!-- Cut Target & Resolution & Duration -->
         <div class="grid-3">
@@ -431,43 +442,6 @@
           </div>
         </div>
 
-        <!-- Optional Context Windows for Long Continuous Cuts (Auto & Manual) -->
-        <div class="cw-shared-box">
-          <div class="cw-head-row">
-            <label for="mCwMode" class="cw-title" data-i18n="m_cw_mode">長尺 Context Windows（任意・既定OFF）</label>
-            <select id="mCwMode" class="cw-mode-select">
-              <option value="off" data-i18n="m_cw_off">OFF（通常 〜362f / 15s）</option>
-              <option value="auto" data-i18n="m_cw_auto">自動（窓長超で有効 〜1569f / 65s）</option>
-              <option value="on" data-i18n="m_cw_on">ON（強制有効 〜1569f / 65s）</option>
-            </select>
-            <span id="cwWindowHint" class="badge">最大 362f</span>
-          </div>
-          <div id="cwOptionsWrap" class="cw-options-wrap hidden">
-            <div class="cw-grid-4">
-              <div class="field">
-                <label for="mCwLength" data-i18n="m_cw_length">窓長 (f)</label>
-                <input id="mCwLength" type="number" min="22" max="362" value="209" />
-              </div>
-              <div class="field">
-                <label for="mCwOverlap" data-i18n="m_cw_overlap">重なり (f)</label>
-                <input id="mCwOverlap" type="number" min="5" max="209" value="39" />
-              </div>
-              <div class="field">
-                <label for="mCwCarry" data-i18n="m_cw_carry">引継ロック (f)</label>
-                <input id="mCwCarry" type="number" min="0" max="209" value="22" />
-              </div>
-              <div class="field">
-                <label for="mCwSeqSteps" data-i18n="m_cw_seq_steps">逐次Step (空=自動)</label>
-                <input id="mCwSeqSteps" type="number" min="0" max="50" placeholder="自動" />
-              </div>
-            </div>
-            <div class="field" style="margin-bottom:0">
-              <label for="mCwPrompts" data-i18n="m_cw_prompts">窓ごとプロンプト（任意・空欄時は共通プロンプト／区切りは ---）</label>
-              <textarea id="mCwPrompts" rows="2" data-i18n-placeholder="m_cw_prompts_ph" placeholder="Window 1 のプロンプト&#10;---&#10;Window 2 のプロンプト（任意）"></textarea>
-            </div>
-          </div>
-        </div>
-
         <div id="autoModePanel" class="mode-panel">
           <div class="priority-cards">
             <label class="prio-card">
@@ -574,6 +548,61 @@
             </div>
           </div>
         </div>
+        </div><!-- /#genTabStandard -->
+
+        <!-- Dedicated Context Windows Long Clip Tab (Completely Separate from Standard Cut Form) -->
+        <div id="genTabCw" class="cw-tab-panel hidden">
+          <div class="cw-shared-box">
+            <div class="cw-head-row">
+              <label for="mCwMode" class="cw-title" data-i18n="m_cw_mode">長尺 Context Windows（任意・既定OFF）</label>
+              <select id="mCwMode" class="cw-mode-select">
+                <option value="off" data-i18n="m_cw_off">OFF（通常 〜362f / 15s）</option>
+                <option value="auto" data-i18n="m_cw_auto">自動（窓長超で有効 〜1569f / 65s）</option>
+                <option value="on" data-i18n="m_cw_on">ON（強制有効 〜1569f / 65s）</option>
+              </select>
+              <span id="cwWindowHint" class="badge">最大 362f</span>
+            </div>
+
+            <div class="cw-preset-bar">
+              <span class="mini-label" data-i18n="cw_quick_len">長尺プリセット:</span>
+              <button type="button" class="btn btn-xs cw-len-preset" data-cw-frames="379">2窓 379f (15.8s)</button>
+              <button type="button" class="btn btn-xs cw-len-preset" data-cw-frames="549">3窓 549f (22.9s)</button>
+              <button type="button" class="btn btn-xs cw-len-preset" data-cw-frames="719">4窓 719f (30.0s)</button>
+              <button type="button" class="btn btn-xs cw-len-preset" data-cw-frames="889">5窓 889f (37.0s)</button>
+            </div>
+
+            <div id="cwOptionsWrap" class="cw-options-wrap">
+              <div class="cw-grid-4">
+                <div class="field">
+                  <label for="mCwLength" data-i18n="m_cw_length">窓長 (f)</label>
+                  <input id="mCwLength" type="number" min="22" max="362" value="209" />
+                </div>
+                <div class="field">
+                  <label for="mCwOverlap" data-i18n="m_cw_overlap">重なり (f)</label>
+                  <input id="mCwOverlap" type="number" min="5" max="209" value="39" />
+                </div>
+                <div class="field">
+                  <label for="mCwCarry" data-i18n="m_cw_carry">引継ロック (f)</label>
+                  <input id="mCwCarry" type="number" min="0" max="209" value="22" />
+                </div>
+                <div class="field">
+                  <label for="mCwSeqSteps" data-i18n="m_cw_seq_steps">逐次Step (空=自動)</label>
+                  <input id="mCwSeqSteps" type="number" min="0" max="50" placeholder="自動" />
+                </div>
+              </div>
+              <div class="cw-win-toolbar">
+                <strong class="cw-title" data-i18n="cw_per_win_title">🪟 ウィンドウ別設定（プロンプト・参照画像・参照動画）</strong>
+                <div class="inline-controls">
+                  <button type="button" id="btnCwCopyGlobalRefs" class="btn btn-xs" data-i18n="cw_copy_global_refs">📋 通常タブの参照画像を全窓へコピー</button>
+                  <button type="button" id="btnCwClearWindows" class="btn btn-xs" data-i18n="cw_clear_windows">🗑 窓別設定をクリア</button>
+                </div>
+              </div>
+              <p class="hint" data-i18n="cw_per_win_hint">空欄の項目は「通常生成」タブのプロンプト／参照画像／参照動画（時間帯自動スライス）を引き継ぎます。各枠へ画像・動画を直接ドラッグ＆ドロップできます。</p>
+              <div id="cwWindowsEditor" class="cw-windows-editor"></div>
+              <textarea id="mCwPrompts" class="hidden" rows="1"></textarea>
+            </div>
+          </div>
+        </div>
 
         <!-- Live Auto-Plan Preview -->
         <div id="planPreviewBox" class="plan-box">
@@ -599,6 +628,9 @@
         </div>
       </section>
     </section>
+
+    <!-- Center-Right Resizable Splitter -->
+    <div id="splitterRight" class="pane-splitter" title="ドラッグで右ペインの幅を変更（ダブルクリックでリセット）"></div>
 
     <!-- Right Column: Video Player, Next-Cut Linking & History -->
     <section class="panel panel-right">
@@ -646,8 +678,13 @@
             <select id="historyFilterCut" class="select-xs">
               <option value="all" data-i18n="filter_all_cuts">すべてのカット</option>
             </select>
+            <label class="btn btn-xs btn-accent" data-i18n-title="btn_upload_take_tip" title="外部で補正・編集した動画を選択中カットの採用動画としてアップロード"><span data-i18n="btn_upload_take">📤 補正動画アップ</span><input id="uploadTakeVideoInput" type="file" accept="video/*" class="hidden-file" /></label>
             <button id="btnDeleteSelected" class="btn btn-xs btn-danger" data-i18n="btn_delete_selected">選択を削除</button>
           </div>
+        </div>
+        <div id="uploadTakeDropZone" class="upload-take-dropzone">
+          <span data-i18n="upload_take_drop_hint">📤 補正済み動画（MP4/MOV/WEBM）をここに D&amp;D して選択中カットへ登録</span>
+          <label class="enh-check-label" style="margin-left:auto"><input id="uploadTakeAutoAdopt" type="checkbox" checked /> <span data-i18n="upload_take_auto_adopt">即採用</span></label>
         </div>
         <div id="historyList" class="history-list"></div>
       </section>
@@ -975,7 +1012,9 @@
       </div>
       <div class="pd-tabs-bar">
         <button type="button" class="pd-tab active" data-pd-tab="basic" data-i18n="pd_tab_basic">⚙ 基本・出力設定</button>
-        <button type="button" class="pd-tab" data-pd-tab="script" data-i18n="pd_tab_script">📜 脚本・更新歴</button>
+        <button type="button" class="pd-tab" data-pd-tab="script" data-i18n="pd_tab_script_only">📜 脚本</button>
+        <button type="button" class="pd-tab" data-pd-tab="script_history" data-i18n="pd_tab_script_hist">📝 脚本更新歴</button>
+        <button type="button" class="pd-tab" data-pd-tab="previz_history" data-i18n="pd_tab_previz_hist">🎬 プリビズ更新歴</button>
       </div>
       <div class="app-dialog-body">
         <div id="pdTabBasic" class="pd-tab-panel">
@@ -990,12 +1029,15 @@
           <div class="field">
             <div class="label-row">
               <label for="pdCommentInput" data-i18n="pd_comment_label">コメント</label>
-              <div class="md-toggle" data-md-for="pdComment">
-                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
-                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              <div class="inline-controls">
+                <div class="md-toggle" data-md-for="pdComment">
+                  <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                  <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+                </div>
+                <button type="button" id="btnExpandPdComment" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
               </div>
             </div>
-            <textarea id="pdCommentInput" rows="3" data-i18n-placeholder="pd_comment_ph" placeholder="作品のメモや方針など（Markdown 対応）"></textarea>
+            <textarea id="pdCommentInput" rows="5" data-i18n-placeholder="pd_comment_ph" placeholder="作品のメモや方針など（Markdown 対応）"></textarea>
             <div id="pdCommentPreview" class="md-preview hidden"></div>
           </div>
           <div class="pd-render-box">
@@ -1034,8 +1076,8 @@
           </div>
         </div>
 
-        <div id="pdTabScript" class="pd-tab-panel hidden">
-          <div class="field">
+        <div id="pdTabScript" class="pd-tab-panel pd-tab-fill hidden">
+          <div class="field pd-fill-field">
             <div class="label-row">
               <label for="pdScriptInput" data-i18n="pd_script_label">📜 プロジェクト脚本（Markdown 対応）</label>
               <div class="inline-controls">
@@ -1046,11 +1088,13 @@
                 <button type="button" id="btnExpandPdScript" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
               </div>
             </div>
-            <textarea id="pdScriptInput" rows="6" data-i18n-placeholder="pd_script_ph" placeholder="作品全体の脚本・構成・プロットを Markdown で記述"></textarea>
-            <div id="pdScriptPreview" class="md-preview hidden"></div>
+            <textarea id="pdScriptInput" rows="18" class="pd-tall-textarea" data-i18n-placeholder="pd_script_ph" placeholder="作品全体の脚本・構成・プロットを Markdown で記述"></textarea>
+            <div id="pdScriptPreview" class="md-preview pd-tall-preview hidden"></div>
           </div>
+        </div>
 
-          <div class="hist-log-box">
+        <div id="pdTabScriptHist" class="pd-tab-panel pd-tab-fill hidden">
+          <div class="hist-log-box hist-log-box-tall">
             <div class="label-row">
               <strong data-i18n="pd_script_hist_label">📝 脚本更新歴</strong>
               <div class="inline-controls">
@@ -1062,14 +1106,16 @@
               </div>
             </div>
             <div class="hist-add-row">
-              <textarea id="pdScriptHistNewInput" rows="2" data-i18n-placeholder="pd_script_hist_ph" placeholder="脚本の更新内容を入力（Markdown 対応）して「＋ 追加」"></textarea>
+              <textarea id="pdScriptHistNewInput" rows="3" data-i18n-placeholder="pd_script_hist_ph" placeholder="脚本の更新内容を入力（Markdown 対応）して「＋ 追加」"></textarea>
               <div id="pdScriptHistNewPreview" class="md-preview hidden"></div>
               <button type="button" id="btnAddScriptHistory" class="btn btn-xs btn-accent" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
             </div>
-            <div id="pdScriptHistList" class="hist-entry-list"></div>
+            <div id="pdScriptHistList" class="hist-entry-list hist-entry-list-tall"></div>
           </div>
+        </div>
 
-          <div class="hist-log-box">
+        <div id="pdTabPrevizHist" class="pd-tab-panel pd-tab-fill hidden">
+          <div class="hist-log-box hist-log-box-tall">
             <div class="label-row">
               <strong data-i18n="pd_previz_hist_label">🎬 プリビズ更新歴</strong>
               <div class="inline-controls">
@@ -1081,11 +1127,11 @@
               </div>
             </div>
             <div class="hist-add-row">
-              <textarea id="pdPrevizHistNewInput" rows="2" data-i18n-placeholder="pd_previz_hist_ph" placeholder="プリビズの更新内容・調整方針を入力（Markdown 対応）して「＋ 追加」"></textarea>
+              <textarea id="pdPrevizHistNewInput" rows="3" data-i18n-placeholder="pd_previz_hist_ph" placeholder="プリビズの更新内容・調整方針を入力（Markdown 対応）して「＋ 追加」"></textarea>
               <div id="pdPrevizHistNewPreview" class="md-preview hidden"></div>
               <button type="button" id="btnAddPrevizHistory" class="btn btn-xs btn-accent" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
             </div>
-            <div id="pdPrevizHistList" class="hist-entry-list"></div>
+            <div id="pdPrevizHistList" class="hist-entry-list hist-entry-list-tall"></div>
           </div>
         </div>
       </div>
@@ -1236,12 +1282,15 @@
         <div class="field">
           <div class="label-row">
             <label for="cdCommentInput" data-i18n="cd_comment_label">コメント</label>
-            <div class="md-toggle" data-md-for="cdComment">
-              <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
-              <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+            <div class="inline-controls">
+              <div class="md-toggle" data-md-for="cdComment">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+              <button type="button" id="btnExpandCdComment" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
             </div>
           </div>
-          <textarea id="cdCommentInput" rows="2" data-i18n-placeholder="cd_comment_ph" placeholder="申し送りやメモ（Markdown 対応）"></textarea>
+          <textarea id="cdCommentInput" rows="4" data-i18n-placeholder="cd_comment_ph" placeholder="申し送りやメモ（Markdown 対応）"></textarea>
           <div id="cdCommentPreview" class="md-preview hidden"></div>
         </div>
         <div class="details-meta-row">
@@ -1319,8 +1368,13 @@
       </div>
       <div class="app-dialog-body rs-summary-body">
         <div id="rsStatsBar" class="rs-stats-bar"></div>
+        <div id="rsTabsBar" class="pd-tabs-bar" style="margin:0 0 8px;padding:0;border-radius:6px">
+          <button type="button" class="pd-tab active" data-rs-tab="script_history"><span data-i18n="rs_tab_script">📝 脚本更新</span> <span id="rsTabScriptCount" class="badge">0</span></button>
+          <button type="button" class="pd-tab" data-rs-tab="previz_history"><span data-i18n="rs_tab_previz">🎬 プリビズ更新</span> <span id="rsTabPrevizCount" class="badge">0</span></button>
+          <button type="button" class="pd-tab" data-rs-tab="cuts"><span data-i18n="rs_tab_cuts">✂ カット更新</span> <span id="rsTabCutsCount" class="badge">0</span></button>
+        </div>
         <div class="rs-filter-bar">
-          <div class="inline-controls">
+          <div id="rsCutFilterGroup" class="inline-controls hidden">
             <button type="button" class="btn btn-xs active" data-rs-filter="all" data-i18n="rs_filter_all">すべて</button>
             <button type="button" class="btn btn-xs" data-rs-filter="review_notes" data-i18n="rs_filter_review">指摘事項あり</button>
             <button type="button" class="btn btn-xs" data-rs-filter="revision_history" data-i18n="rs_filter_rev">修正歴あり</button>

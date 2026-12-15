@@ -25,6 +25,8 @@ const state = {
   linkSource: null,
   lastKeyLinkSource: null,
   guideVideoTakeId: "",
+  cwWindows: [],
+  genTab: "standard",
   activeJobId: null,
   jobTimer: null,
   planTimer: null,
@@ -105,33 +107,292 @@ function formatCwPromptsText(arr) {
   return arr.map((s) => String(s || "").trim()).filter(Boolean).join("\n---\n");
 }
 
+function normalizeCwWindowsList(raw, fallbackPrompts = null) {
+  const out = [];
+  if (Array.isArray(raw) && raw.length) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      out.push({
+        prompt: typeof item.prompt === "string" ? item.prompt : "",
+        ref_images: Array.isArray(item.ref_images) ? item.ref_images.filter((s) => typeof s === "string" && s.trim()) : [],
+        ref_videos: Array.isArray(item.ref_videos) ? item.ref_videos.filter((s) => typeof s === "string" && s.trim()) : [],
+      });
+    }
+  } else if (Array.isArray(fallbackPrompts) && fallbackPrompts.length) {
+    for (const p of fallbackPrompts) {
+      out.push({ prompt: typeof p === "string" ? p : "", ref_images: [], ref_videos: [] });
+    }
+  }
+  return out;
+}
+
+function cleanCwWindowsForPayload() {
+  const arr = (state.cwWindows || []).map((w) => ({
+    prompt: (w && typeof w.prompt === "string" ? w.prompt : "").trim(),
+    ref_images: Array.isArray(w && w.ref_images) ? w.ref_images.filter(Boolean) : [],
+    ref_videos: Array.isArray(w && w.ref_videos) ? w.ref_videos.filter(Boolean) : [],
+  }));
+  const hasAny = arr.some((w) => w.prompt || w.ref_images.length || w.ref_videos.length);
+  return hasAny ? arr : [];
+}
+
+function computeCwWindowSpecs() {
+  const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
+  const aligned = currentAlignedFrames();
+  const cwLen = Math.max(22, Math.min(362, parseInt($("mCwLength") && $("mCwLength").value, 10) || 209));
+  const cwOv = Math.max(5, Math.min(cwLen - 17, parseInt($("mCwOverlap") && $("mCwOverlap").value, 10) || 39));
+  const stride = Math.max(17, cwLen - cwOv);
+  if (aligned <= cwLen) {
+    return [{ idx: 0, f_start: 0, f_end: aligned, t0: 0, t1: aligned / fps }];
+  }
+  const wins = [];
+  let s = 0;
+  let idx = 0;
+  while (s + cwLen < aligned) {
+    wins.push({ idx, f_start: s, f_end: s + cwLen, t0: s / fps, t1: (s + cwLen) / fps });
+    s += stride;
+    idx++;
+  }
+  const lastStart = Math.max(0, aligned - cwLen);
+  wins.push({ idx, f_start: lastStart, f_end: aligned, t0: lastStart / fps, t1: aligned / fps });
+  return wins;
+}
+
+function setGenTab(tab) {
+  state.genTab = tab === "cw" ? "cw" : "standard";
+  document.querySelectorAll(".gen-mode-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.genTab === state.genTab);
+  });
+  if ($("genTabStandard")) $("genTabStandard").classList.toggle("hidden", state.genTab !== "standard");
+  if ($("genTabCw")) $("genTabCw").classList.toggle("hidden", state.genTab !== "cw");
+  if (state.genTab === "cw") {
+    renderCwWindowsEditor();
+  }
+}
+
+async function uploadFileForCwWindow(winIdx, kind, files) {
+  if (!state.project || !files || !files.length) return;
+  while (state.cwWindows.length <= winIdx) {
+    state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+  }
+  const slotKey = kind === "ref_video" ? "ref_videos" : "ref_images";
+  const maxItems = kind === "ref_video" ? 3 : 9;
+  for (const file of files) {
+    try {
+      const res = await api(`/api/projects/${state.project.id}/assets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Filename": encodeURIComponent(file.name || "upload.bin"),
+          "X-Kind": kind,
+        },
+        body: file,
+      });
+      if (res && res.asset && res.asset.id) {
+        if (!state.project.assets) state.project.assets = {};
+        state.project.assets[res.asset.id] = res.asset;
+        if (!state.cwWindows[winIdx][slotKey].includes(res.asset.id) && state.cwWindows[winIdx][slotKey].length < maxItems) {
+          state.cwWindows[winIdx][slotKey].push(res.asset.id);
+        }
+      }
+    } catch (e) {
+      showToast(`アップロード失敗: ${e.message}`, 4500);
+    }
+  }
+  renderCwWindowsEditor();
+  schedulePlanPreview();
+  scheduleSaveCutSettings();
+}
+
+function renderCwWindowsEditor() {
+  const wrap = $("cwWindowsEditor");
+  if (!wrap) return;
+  const specs = computeCwWindowSpecs();
+  const mode = $("mCwMode") ? $("mCwMode").value : "off";
+  if (mode === "off") {
+    wrap.innerHTML = `<div class="hint">Context Windows を「自動」または「ON」にするか、上の長尺プリセットを選ぶとウィンドウ別設定が表示されます。</div>`;
+    return;
+  }
+  while (state.cwWindows.length < specs.length) {
+    state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+  }
+  const assetMap = (state.project && state.project.assets) || {};
+  const allImages = Object.values(assetMap).filter((a) => a && (a.kind === "ref_image" || a.kind === "keyframe" || /^(png|jpe?g|webp|bmp)$/i.test(a.ext || "")));
+  const allVideos = Object.values(assetMap).filter((a) => a && (a.kind === "ref_video" || /^(mp4|mov|webm|mkv)$/i.test(a.ext || "")));
+
+  wrap.innerHTML = "";
+  for (const sp of specs) {
+    const wi = sp.idx;
+    const wData = state.cwWindows[wi] || { prompt: "", ref_images: [], ref_videos: [] };
+    const card = document.createElement("div");
+    card.className = "cw-win-card";
+    card.innerHTML = `
+      <div class="cw-win-card-head">
+        <strong>Window ${wi + 1}</strong>
+        <span class="badge">${sp.f_start}..${sp.f_end}f (${sp.t0.toFixed(1)}s - ${sp.t1.toFixed(1)}s)</span>
+      </div>
+      <div class="field" style="margin-bottom:4px">
+        <textarea class="cw-win-prompt" rows="2" placeholder="Window ${wi + 1} 専用プロンプト（空欄時は通常タブのプロンプトを使用）">${escapeHtml(wData.prompt || "")}</textarea>
+      </div>
+      <div class="cw-win-media-row">
+        <div class="cw-win-slot" data-cw-slot="ref_images">
+          <div class="cw-win-slot-head">
+            <span>参照画像 (${(wData.ref_images || []).length}/9)</span>
+            <div class="inline-controls">
+              <select class="select-xs cw-pick-img" style="max-width:110px">
+                <option value="">＋既存画像</option>
+                ${allImages.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.orig_name || a.id.slice(0, 8))}</option>`).join("")}
+              </select>
+              <label class="btn btn-xs">＋追加<input type="file" accept="image/*" multiple class="hidden-file cw-up-img" /></label>
+            </div>
+          </div>
+          <div class="cw-win-chips cw-img-chips"></div>
+        </div>
+        <div class="cw-win-slot" data-cw-slot="ref_videos">
+          <div class="cw-win-slot-head">
+            <span>参照動画 (${(wData.ref_videos || []).length}/3・空=自動スライス)</span>
+            <div class="inline-controls">
+              <select class="select-xs cw-pick-vid" style="max-width:110px">
+                <option value="">＋既存動画</option>
+                ${allVideos.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.orig_name || a.id.slice(0, 8))}</option>`).join("")}
+              </select>
+              <label class="btn btn-xs">＋追加<input type="file" accept="video/*" class="hidden-file cw-up-vid" /></label>
+            </div>
+          </div>
+          <div class="cw-win-chips cw-vid-chips"></div>
+        </div>
+      </div>
+    `;
+
+    // Prompt listener
+    const pTa = card.querySelector(".cw-win-prompt");
+    pTa.addEventListener("input", () => {
+      state.cwWindows[wi].prompt = pTa.value;
+    });
+    pTa.addEventListener("change", () => {
+      state.cwWindows[wi].prompt = pTa.value;
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+    });
+
+    // Render chips helper
+    const renderChips = (container, listKey, isImg) => {
+      container.innerHTML = "";
+      const ids = state.cwWindows[wi][listKey] || [];
+      if (!ids.length) {
+        container.innerHTML = `<span class="hint" style="margin:0;font-size:10.5px">${isImg ? "未設定（通常タブを引き継ぎ）" : "未設定（通常タブ動画を自動スライス）"}</span>`;
+        return;
+      }
+      ids.forEach((aid, idx) => {
+        const meta = assetMap[aid];
+        const name = (meta && meta.orig_name) || aid.slice(0, 8);
+        const chip = document.createElement("span");
+        chip.className = "cw-win-chip";
+        const thumb = isImg && state.project ? `<img src="/api/projects/${state.project.id}/assets/${aid}" alt="" />` : "";
+        chip.innerHTML = `${thumb}<span class="chip-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span><button type="button" class="btn btn-xs" style="padding:0 4px">×</button>`;
+        chip.querySelector("button").addEventListener("click", () => {
+          state.cwWindows[wi][listKey].splice(idx, 1);
+          renderCwWindowsEditor();
+          schedulePlanPreview();
+          scheduleSaveCutSettings();
+        });
+        container.appendChild(chip);
+      });
+    };
+    renderChips(card.querySelector(".cw-img-chips"), "ref_images", true);
+    renderChips(card.querySelector(".cw-vid-chips"), "ref_videos", false);
+
+    // Pick existing image/video
+    card.querySelector(".cw-pick-img").addEventListener("change", (e) => {
+      const aid = e.target.value;
+      e.target.value = "";
+      if (aid && !state.cwWindows[wi].ref_images.includes(aid) && state.cwWindows[wi].ref_images.length < 9) {
+        state.cwWindows[wi].ref_images.push(aid);
+        renderCwWindowsEditor();
+        schedulePlanPreview();
+        scheduleSaveCutSettings();
+      }
+    });
+    card.querySelector(".cw-pick-vid").addEventListener("change", (e) => {
+      const aid = e.target.value;
+      e.target.value = "";
+      if (aid && !state.cwWindows[wi].ref_videos.includes(aid) && state.cwWindows[wi].ref_videos.length < 3) {
+        state.cwWindows[wi].ref_videos.push(aid);
+        renderCwWindowsEditor();
+        schedulePlanPreview();
+        scheduleSaveCutSettings();
+      }
+    });
+
+    // File uploads
+    card.querySelector(".cw-up-img").addEventListener("change", async (e) => {
+      const files = [...e.target.files];
+      e.target.value = "";
+      await uploadFileForCwWindow(wi, "ref_image", files);
+    });
+    card.querySelector(".cw-up-vid").addEventListener("change", async (e) => {
+      const files = [...e.target.files];
+      e.target.value = "";
+      await uploadFileForCwWindow(wi, "ref_video", files);
+    });
+
+    // Drag & Drop per slot
+    card.querySelectorAll(".cw-win-slot").forEach((slotEl) => {
+      const isVid = slotEl.dataset.cwSlot === "ref_videos";
+      slotEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        slotEl.classList.add("drag-over");
+      });
+      slotEl.addEventListener("dragleave", () => slotEl.classList.remove("drag-over"));
+      slotEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        slotEl.classList.remove("drag-over");
+        const files = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
+        if (files.length) {
+          await uploadFileForCwWindow(wi, isVid ? "ref_video" : "ref_image", files);
+        }
+      });
+    });
+
+    wrap.appendChild(card);
+  }
+}
+
 function syncContextWindowsUi() {
   const mode = $("mCwMode") ? $("mCwMode").value : "off";
   const enabled = mode !== "off";
-  if ($("cwOptionsWrap")) {
-    $("cwOptionsWrap").classList.toggle("hidden", !enabled);
-  }
   if ($("framesInput")) {
     $("framesInput").max = enabled ? "1569" : "362";
   }
   if ($("secondsInput")) {
     $("secondsInput").max = enabled ? "66.0" : "15.0";
   }
+  const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
+  const aligned = currentAlignedFrames();
+  const specs = computeCwWindowSpecs();
+  const nWin = specs.length;
   if ($("cwWindowHint")) {
-    const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
     if (!enabled) {
       $("cwWindowHint").textContent = `最大 362f (${(362 / fps).toFixed(1)}s)`;
     } else {
-      const aligned = currentAlignedFrames();
-      const cwLen = Math.max(22, Math.min(362, parseInt($("mCwLength") && $("mCwLength").value, 10) || 209));
-      const cwOv = Math.max(5, Math.min(cwLen - 17, parseInt($("mCwOverlap") && $("mCwOverlap").value, 10) || 39));
-      const stride = Math.max(17, cwLen - cwOv);
-      const nWin = aligned <= cwLen ? 1 : Math.ceil((aligned - cwLen) / stride) + 1;
       $("cwWindowHint").textContent =
         nWin > 1
           ? `CW ${nWin}窓 (${aligned}f / ${(aligned / fps).toFixed(1)}s)`
           : `最大 1569f (現在 ${aligned}f・1窓)`;
     }
+  }
+  if ($("genTabCwBadge")) {
+    const b = $("genTabCwBadge");
+    if (!enabled) {
+      b.textContent = "OFF";
+      b.className = "badge badge-muted";
+    } else {
+      b.textContent = nWin > 1 ? `ON · ${nWin}窓` : `${mode.toUpperCase()}`;
+      b.className = "badge badge-accent";
+    }
+  }
+  if (state.genTab === "cw") {
+    renderCwWindowsEditor();
   }
 }
 
@@ -1014,6 +1275,7 @@ function defaultCutSettings() {
       cw_carry: 22,
       cw_seq_steps: null,
       cw_prompts: [],
+      cw_windows: [],
       guide_video_take_id: "",
       guide_video_frames: 22,
     },
@@ -1135,6 +1397,7 @@ function collectCutSettingsFromForm() {
       cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
       cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
       cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      cw_windows: cleanCwWindowsForPayload(),
       guide_video_take_id: (state.guideVideoTakeId || "").trim(),
       guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
@@ -1193,6 +1456,7 @@ function applyManualParamsToForm(rawMp) {
   if ($("mCwCarry")) $("mCwCarry").value = mp.cw_carry !== undefined && mp.cw_carry !== null ? mp.cw_carry : 22;
   if ($("mCwSeqSteps")) $("mCwSeqSteps").value = mp.cw_seq_steps !== undefined && mp.cw_seq_steps !== null ? mp.cw_seq_steps : "";
   if ($("mCwPrompts")) $("mCwPrompts").value = formatCwPromptsText(mp.cw_prompts);
+  state.cwWindows = normalizeCwWindowsList(mp.cw_windows, mp.cw_prompts);
   state.guideVideoTakeId = typeof mp.guide_video_take_id === "string" ? mp.guide_video_take_id.trim() : "";
   if ($("mGuideVideoFrames")) $("mGuideVideoFrames").value = mp.guide_video_frames !== undefined && mp.guide_video_frames !== null ? mp.guide_video_frames : 22;
   syncContextWindowsUi();
@@ -1467,6 +1731,18 @@ function selectCut(c, opts = {}) {
   renderCuts();
   updateAdjacentKeyframeButtons();
 
+  // Auto-filter right Take History pane to the newly selected cut
+  const histSel = $("historyFilterCut");
+  if (histSel) {
+    if (![...histSel.options].some((o) => o.value === cut.id)) {
+      renderHistoryFilter();
+    }
+    if ([...histSel.options].some((o) => o.value === cut.id)) {
+      histSel.value = cut.id;
+    }
+  }
+  renderHistory();
+
   if (selTake) {
     playTake(selTake);
   } else {
@@ -1700,6 +1976,7 @@ function renderHistory() {
           <span class="cut-num-badge">#${t.cut_number}</span>
           <span>${escapeHtml(t.cut_name || "Cut " + t.cut_number)}</span>
           <span class="badge ${statusCls}">${escapeHtml(statusLabel)}</span>
+          ${t.resolved_model === "uploaded" || t.param_mode === "uploaded" ? `<span class="badge badge-accent">${escapeHtml(window.t("badge_uploaded"))}</span>` : ""}
           ${adoptedBadge}
           ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<span class="badge badge-accent">${escapeHtml(window.t("badge_enhanced"))}</span>` : ""}
         </div>
@@ -2762,6 +3039,7 @@ function collectRequestPayload() {
       cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
       cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
       cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      cw_windows: cleanCwWindowsForPayload(),
       guide_video_take_id: (state.guideVideoTakeId || "").trim(),
       guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
@@ -3886,6 +4164,8 @@ function bindEvents() {
     });
     $("pdTabBasic").classList.toggle("hidden", tab !== "basic");
     $("pdTabScript").classList.toggle("hidden", tab !== "script");
+    if ($("pdTabScriptHist")) $("pdTabScriptHist").classList.toggle("hidden", tab !== "script_history");
+    if ($("pdTabPrevizHist")) $("pdTabPrevizHist").classList.toggle("hidden", tab !== "previz_history");
   }
   document.querySelectorAll(".pd-tab").forEach((b) => {
     b.addEventListener("click", () => setPdTab(b.dataset.pdTab));
@@ -4066,13 +4346,23 @@ function bindEvents() {
     }
   }
 
+  function isPdExpandTextKind(kind) {
+    return kind === "script" || kind === "pd_comment" || kind === "cd_comment";
+  }
+
   function closePdExpandModal() {
     if (pdExpandState.kind === "script") {
       $("pdScriptInput").value = $("pdExpandScriptInput").value;
       const pv = $("pdScriptPreview");
-      if (pv && !pv.classList.contains("hidden")) {
-        setMdFieldMode("pdScript", "preview");
-      }
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("pdScript", "preview");
+    } else if (pdExpandState.kind === "pd_comment") {
+      $("pdCommentInput").value = $("pdExpandScriptInput").value;
+      const pv = $("pdCommentPreview");
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("pdComment", "preview");
+    } else if (pdExpandState.kind === "cd_comment") {
+      $("cdCommentInput").value = $("pdExpandScriptInput").value;
+      const pv = $("cdCommentPreview");
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("cdComment", "preview");
     }
     pdExpandState.kind = null;
     $("pdExpandModal").classList.add("hidden");
@@ -4082,17 +4372,28 @@ function bindEvents() {
     if (!state.project) return;
     pdExpandState.kind = kind;
     pdExpandState.search = "";
-    const isScript = kind === "script";
-    $("pdExpandScriptPane").classList.toggle("hidden", !isScript);
-    $("pdExpandScriptModes").classList.toggle("hidden", !isScript);
-    $("btnPdExpandSaveScript").classList.toggle("hidden", !isScript);
-    $("pdExpandHistPane").classList.toggle("hidden", isScript);
+    const isText = isPdExpandTextKind(kind);
+    $("pdExpandScriptPane").classList.toggle("hidden", !isText);
+    $("pdExpandScriptModes").classList.toggle("hidden", !isText);
+    $("btnPdExpandSaveScript").classList.toggle("hidden", !isText);
+    $("pdExpandHistPane").classList.toggle("hidden", isText);
 
-    if (isScript) {
-      $("pdExpandTitle").textContent = `${t("pd_script_label")} — ${state.project.name || ""}`;
-      $("pdExpandScriptInput").value = $("pdScriptInput").value;
-      const initialMode = $("pdScriptInput").value.trim() ? "preview" : "raw";
-      setPdExpandScriptMode(initialMode);
+    if (isText) {
+      let srcVal = "";
+      if (kind === "script") {
+        $("pdExpandTitle").textContent = `${t("pd_script_label")} — ${state.project.name || ""}`;
+        srcVal = $("pdScriptInput").value;
+      } else if (kind === "pd_comment") {
+        $("pdExpandTitle").textContent = `📝 ${t("pd_comment_label")} — ${state.project.name || ""}`;
+        srcVal = $("pdCommentInput").value;
+      } else if (kind === "cd_comment") {
+        const cutNum = $("cdNumberInput") ? $("cdNumberInput").value : "";
+        const cutName = $("cdNameInput") ? $("cdNameInput").value : "";
+        $("pdExpandTitle").textContent = `💬 Cut #${cutNum}${cutName ? ` (${cutName})` : ""} ${t("cd_comment_label")}`;
+        srcVal = $("cdCommentInput").value;
+      }
+      $("pdExpandScriptInput").value = srcVal;
+      setPdExpandScriptMode(srcVal.trim() ? "preview" : "raw");
     } else {
       const isScriptHist = kind === "script_history";
       $("pdExpandTitle").textContent = `${isScriptHist ? t("pd_script_hist_label") : t("pd_previz_hist_label")} — ${state.project.name || ""}`;
@@ -4107,6 +4408,8 @@ function bindEvents() {
   }
 
   $("btnExpandPdScript").addEventListener("click", () => openPdExpandModal("script"));
+  if ($("btnExpandPdComment")) $("btnExpandPdComment").addEventListener("click", () => openPdExpandModal("pd_comment"));
+  if ($("btnExpandCdComment")) $("btnExpandCdComment").addEventListener("click", () => openPdExpandModal("cd_comment"));
   $("btnExpandPdScriptHist").addEventListener("click", () => openPdExpandModal("script_history"));
   $("btnExpandPdPrevizHist").addEventListener("click", () => openPdExpandModal("previz_history"));
   $("btnClosePdExpand").addEventListener("click", closePdExpandModal);
@@ -4118,25 +4421,57 @@ function bindEvents() {
     btn.addEventListener("click", () => setPdExpandScriptMode(btn.dataset.expMode));
   });
   $("pdExpandScriptInput").addEventListener("input", () => {
-    $("pdScriptInput").value = $("pdExpandScriptInput").value;
+    const val = $("pdExpandScriptInput").value;
+    if (pdExpandState.kind === "script") $("pdScriptInput").value = val;
+    else if (pdExpandState.kind === "pd_comment") $("pdCommentInput").value = val;
+    else if (pdExpandState.kind === "cd_comment") $("cdCommentInput").value = val;
     if (pdExpandState.scriptMode !== "raw") {
       renderPdExpandScriptPreview();
     }
   });
   $("btnPdExpandSaveScript").addEventListener("click", async () => {
     if (!state.project) return;
-    const scriptText = $("pdExpandScriptInput").value;
-    $("pdScriptInput").value = scriptText;
+    const textVal = $("pdExpandScriptInput").value;
     try {
-      const updated = await api(`/api/projects/${state.project.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script: scriptText }),
-      });
-      state.project.script = updated.script || "";
-      state.project.updated_at = updated.updated_at;
-      $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
-      showToast("プロジェクト脚本を保存しました");
+      if (pdExpandState.kind === "script") {
+        $("pdScriptInput").value = textVal;
+        const updated = await api(`/api/projects/${state.project.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ script: textVal }),
+        });
+        state.project.script = updated.script || "";
+        state.project.updated_at = updated.updated_at;
+        $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+        showToast("プロジェクト脚本を保存しました");
+      } else if (pdExpandState.kind === "pd_comment") {
+        $("pdCommentInput").value = textVal;
+        const updated = await api(`/api/projects/${state.project.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ comment: textVal }),
+        });
+        state.project.comment = updated.comment || "";
+        state.project.updated_at = updated.updated_at;
+        $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+        showToast("プロジェクトコメントを保存しました");
+      } else if (pdExpandState.kind === "cd_comment") {
+        $("cdCommentInput").value = textVal;
+        if (editingCutDetailsId) {
+          const updated = await api(`/api/projects/${state.project.id}/cuts/${editingCutDetailsId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ comment: textVal }),
+          });
+          const c = (state.project.cuts || []).find((x) => x.id === editingCutDetailsId);
+          if (c) {
+            c.comment = updated.comment || textVal;
+            if (updated.updated_at) c.updated_at = updated.updated_at;
+          }
+          if ($("cdUpdatedAt") && updated.updated_at) $("cdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+          showToast("カットコメントを保存しました");
+        }
+      }
     } catch (e) {
       showToast(`保存失敗: ${e.message}`, 5000);
     }
@@ -4164,7 +4499,7 @@ function bindEvents() {
   $("btnPdExpandCopy").addEventListener("click", async () => {
     if (!state.project) return;
     let text = "";
-    if (pdExpandState.kind === "script") {
+    if (isPdExpandTextKind(pdExpandState.kind)) {
       text = $("pdExpandScriptInput").value;
     } else if (pdExpandState.kind === "script_history" || pdExpandState.kind === "previz_history") {
       const entries = pdExpandState.kind === "script_history"
@@ -4786,10 +5121,22 @@ function bindEvents() {
   // Unified Project History & Review Notes Summary Modal
   const reviewSummaryState = {
     data: null,
+    tab: "script_history", // script_history | previz_history | cuts
     filter: "all", // all | review_notes | revision_history | with_any
     search: "",
     showScript: false,
   };
+
+  function setReviewSummaryTab(tab) {
+    reviewSummaryState.tab = tab;
+    document.querySelectorAll("[data-rs-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rsTab === tab);
+    });
+    if ($("rsCutFilterGroup")) {
+      $("rsCutFilterGroup").classList.toggle("hidden", tab !== "cuts");
+    }
+    renderReviewSummaryBody();
+  }
 
   function renderReviewSummaryBody() {
     const d = reviewSummaryState.data;
@@ -4800,10 +5147,17 @@ function bindEvents() {
     statsEl.innerHTML = `
       <span class="badge">脚本更新: ${st.script_history_count ?? 0}件</span>
       <span class="badge">プリビズ更新: ${st.previz_history_count ?? 0}件</span>
-      <span class="badge">全カット: ${st.total_cuts ?? 0}</span>
+      <span class="badge">カット更新: ${st.total_cuts ?? 0}</span>
       <span class="badge" style="border-color:rgba(245,158,11,.5);color:#fbbf24">指摘事項あり: ${st.cuts_with_review_notes ?? 0}カット</span>
       <span class="badge">修正歴あり: ${st.cuts_with_revisions ?? 0}カット</span>
     `;
+    if ($("rsTabScriptCount")) $("rsTabScriptCount").textContent = String(st.script_history_count ?? 0);
+    if ($("rsTabPrevizCount")) $("rsTabPrevizCount").textContent = String(st.previz_history_count ?? 0);
+    if ($("rsTabCutsCount")) $("rsTabCutsCount").textContent = String(st.total_cuts ?? 0);
+    if ($("rsCutFilterGroup")) {
+      $("rsCutFilterGroup").classList.toggle("hidden", reviewSummaryState.tab !== "cuts");
+    }
+
     const q = reviewSummaryState.search.trim().toLowerCase();
     const matchText = (txt) => !q || String(txt || "").toLowerCase().includes(q);
 
@@ -4844,10 +5198,16 @@ function bindEvents() {
       bodyEl.appendChild(sec);
     };
 
-    renderHistSec("📝 脚本更新歴", d.script_history);
-    renderHistSec("🎬 プリビズ更新歴", d.previz_history);
+    if (reviewSummaryState.tab === "script_history") {
+      renderHistSec("📝 脚本更新歴", d.script_history);
+      return;
+    }
+    if (reviewSummaryState.tab === "previz_history") {
+      renderHistSec("🎬 プリビズ更新歴", d.previz_history);
+      return;
+    }
 
-    // Unified Per-Cut Revision History & Review Notes
+    // Unified Per-Cut Revision History & Review Notes (カット更新 tab)
     const cutSec = document.createElement("div");
     cutSec.className = "rs-section";
     const cuts = (d.cuts || []).filter((c) => {
@@ -4863,7 +5223,7 @@ function bindEvents() {
       return true;
     });
     const h3 = document.createElement("h3");
-    h3.textContent = `✂ カット別 修正内容歴・指摘事項歴 (${cuts.length}件)`;
+    h3.textContent = `✂ カット更新（修正内容歴・指摘事項歴: ${cuts.length}件）`;
     cutSec.appendChild(h3);
 
     if (!cuts.length) {
@@ -4930,6 +5290,9 @@ function bindEvents() {
   $("btnCloseReviewSummaryFoot").addEventListener("click", closeReviewSummaryModal);
   $("reviewSummaryModal").addEventListener("click", (e) => {
     if (e.target === $("reviewSummaryModal")) closeReviewSummaryModal();
+  });
+  document.querySelectorAll("[data-rs-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setReviewSummaryTab(btn.dataset.rsTab));
   });
   document.querySelectorAll("[data-rs-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5427,6 +5790,157 @@ function bindEvents() {
       scheduleSaveCutSettings();
     });
   }
+
+  // Center Generator Tabs (Standard vs Context Windows Long Clip)
+  document.querySelectorAll(".gen-mode-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setGenTab(btn.dataset.genTab));
+  });
+  document.querySelectorAll(".cw-len-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetFrames = parseInt(btn.dataset.cwFrames, 10);
+      if (!targetFrames) return;
+      if ($("mCwMode")) $("mCwMode").value = "on";
+      setDurationMode("frames");
+      if ($("framesInput")) {
+        $("framesInput").max = "1569";
+        $("framesInput").value = String(targetFrames);
+      }
+      syncContextWindowsUi();
+      updateDurationDisplay();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+    });
+  });
+  if ($("btnCwCopyGlobalRefs")) {
+    $("btnCwCopyGlobalRefs").addEventListener("click", () => {
+      const imgs = [...((state.assets && state.assets.ref_images) || [])];
+      if (!imgs.length) {
+        showToast("通常タブに参照画像が設定されていません", 3000);
+        return;
+      }
+      const specs = computeCwWindowSpecs();
+      while (state.cwWindows.length < specs.length) {
+        state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+      }
+      for (let i = 0; i < specs.length; i++) {
+        state.cwWindows[i].ref_images = [...imgs];
+      }
+      renderCwWindowsEditor();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+      showToast(`参照画像 ${imgs.length} 枚を全 ${specs.length} 窓へコピーしました`, 2500);
+    });
+  }
+  if ($("btnCwClearWindows")) {
+    $("btnCwClearWindows").addEventListener("click", () => {
+      state.cwWindows = [];
+      renderCwWindowsEditor();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+      showToast("窓別設定をクリアしました", 2500);
+    });
+  }
+
+  // Upload Corrected/Edited Video as Take (Button + Drag & Drop)
+  async function uploadCorrectedTakeVideo(file) {
+    if (!state.project || !file) return;
+    await ensureSelectedCutRecord();
+    const cutId = state.selectedCutId || "";
+    const autoAdopt = $("uploadTakeAutoAdopt") ? $("uploadTakeAutoAdopt").checked : true;
+    showToast(`「${file.name}」をアップロード＆プレビュー変換中...`, 15000);
+    try {
+      const qs = new URLSearchParams();
+      if (cutId) qs.set("cut_id", cutId);
+      qs.set("adopt", autoAdopt ? "true" : "false");
+      const res = await api(`/api/projects/${state.project.id}/takes/upload?${qs.toString()}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Filename": encodeURIComponent(file.name || "corrected.mp4"),
+        },
+        body: file,
+      });
+      await loadProject(state.project.id, { preserveForm: true });
+      if (res && res.take) {
+        const freshTake = (state.project.takes || []).find((x) => x.id === res.take.id) || res.take;
+        if (freshTake) playTake(freshTake);
+      }
+      showToast(
+        autoAdopt
+          ? `補正動画「${file.name}」を登録し、採用動画に設定しました`
+          : `補正動画「${file.name}」を履歴へ登録しました`,
+        4000
+      );
+    } catch (e) {
+      showToast(`補正動画アップロード失敗: ${e.message}`, 5500);
+    }
+  }
+  if ($("uploadTakeVideoInput")) {
+    $("uploadTakeVideoInput").addEventListener("change", async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (f) await uploadCorrectedTakeVideo(f);
+    });
+  }
+  if ($("uploadTakeDropZone")) {
+    const dz = $("uploadTakeDropZone");
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("drag-over");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+    dz.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag-over");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) await uploadCorrectedTakeVideo(f);
+    });
+  }
+
+  // Draggable Left & Right Workspace Pane Splitters (persisted in localStorage)
+  (function initPaneSplitters() {
+    const ws = document.querySelector(".workspace");
+    const spL = $("splitterLeft");
+    const spR = $("splitterRight");
+    if (!ws || !spL || !spR) return;
+    const savedL = parseInt(localStorage.getItem("h3rust_pane_left_w") || "", 10);
+    const savedR = parseInt(localStorage.getItem("h3rust_pane_right_w") || "", 10);
+    if (savedL >= 200 && savedL <= 560) ws.style.setProperty("--pane-left-w", `${savedL}px`);
+    if (savedR >= 300 && savedR <= 760) ws.style.setProperty("--pane-right-w", `${savedR}px`);
+
+    const bindSplitter = (el, side, defW, minW, maxW, lsKey) => {
+      el.addEventListener("dblclick", () => {
+        ws.style.setProperty(side === "left" ? "--pane-left-w" : "--pane-right-w", `${defW}px`);
+        localStorage.removeItem(lsKey);
+      });
+      el.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        el.setPointerCapture(ev.pointerId);
+        el.classList.add("dragging");
+        const startX = ev.clientX;
+        const paneEl = side === "left" ? document.querySelector(".panel-left") : document.querySelector(".panel-right");
+        const startW = paneEl ? paneEl.getBoundingClientRect().width : defW;
+        const onMove = (mv) => {
+          const dx = mv.clientX - startX;
+          const nextW = Math.round(Math.max(minW, Math.min(maxW, side === "left" ? startW + dx : startW - dx)));
+          ws.style.setProperty(side === "left" ? "--pane-left-w" : "--pane-right-w", `${nextW}px`);
+        };
+        const onUp = () => {
+          el.classList.remove("dragging");
+          el.removeEventListener("pointermove", onMove);
+          el.removeEventListener("pointerup", onUp);
+          el.removeEventListener("pointercancel", onUp);
+          const finalW = paneEl ? Math.round(paneEl.getBoundingClientRect().width) : defW;
+          localStorage.setItem(lsKey, String(finalW));
+        };
+        el.addEventListener("pointermove", onMove);
+        el.addEventListener("pointerup", onUp);
+        el.addEventListener("pointercancel", onUp);
+      });
+    };
+    bindSplitter(spL, "left", 280, 200, 560, "h3rust_pane_left_w");
+    bindSplitter(spR, "right", 460, 300, 760, "h3rust_pane_right_w");
+  })();
 
   if ($("btnRefreshModels")) {
     $("btnRefreshModels").addEventListener("click", async () => {

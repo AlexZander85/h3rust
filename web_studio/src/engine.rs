@@ -441,8 +441,30 @@ pub fn resolve_generation_plan(
     cancel_file: &Path,
     rdna4_fast_mode: bool,
 ) -> Result<ResolvedPlan, String> {
-    let has_ref_videos = !take.assets.ref_videos.is_empty();
-    let has_ref_images = !take.assets.ref_images.is_empty();
+    let mp = &take.manual_params;
+    let cw_windows_raw = mp.get("cw_windows").and_then(JsonValue::as_array);
+    let cw_has_ref_videos = cw_windows_raw
+        .map(|arr| {
+            arr.iter().any(|w| {
+                w.get("ref_videos")
+                    .and_then(JsonValue::as_array)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let cw_has_ref_images = cw_windows_raw
+        .map(|arr| {
+            arr.iter().any(|w| {
+                w.get("ref_images")
+                    .and_then(JsonValue::as_array)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let has_ref_videos = !take.assets.ref_videos.is_empty() || cw_has_ref_videos;
+    let has_ref_images = !take.assets.ref_images.is_empty() || cw_has_ref_images;
     let has_ref_audios = !take.assets.ref_audios.is_empty();
     let has_any_ref = has_ref_videos || has_ref_images || has_ref_audios;
     let has_keys = take.assets.first_key.is_some()
@@ -452,7 +474,6 @@ pub fn resolve_generation_plan(
 
     let mut warning: Option<String> = None;
     let is_manual = take.param_mode == "manual";
-    let mp = &take.manual_params;
 
     // 1. Model selection (honored in BOTH auto and manual modes when explicitly specified)
     let requested_model = mp.get_str("model").unwrap_or("auto").trim();
@@ -1210,7 +1231,63 @@ pub fn resolve_generation_plan(
             args.push("--cw-prompt".into());
             args.push(wp.clone());
         }
-        let cw_tag = format!("CW {}窓({}f/ov{}f/carry{}f)", n_wins, cw_length, cw_overlap, cw_carry);
+        // Optional per-window config (prompt + ref_images + ref_videos -> written to --cw-config JSON)
+        let mut cw_win_resolved_count = 0usize;
+        if let Some(win_arr) = cw_windows_raw {
+            let mut resolved_items: Vec<JsonValue> = Vec::new();
+            for item in win_arr {
+                let mut obj = JsonValue::obj();
+                let mut has_any = false;
+                if let Some(p) = item.get_str("prompt").map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("prompt".into(), JsonValue::Str(p.to_string()));
+                    has_any = true;
+                }
+                if let Some(imgs) = item.get("ref_images").and_then(JsonValue::as_array) {
+                    let mut paths = Vec::new();
+                    for v in imgs {
+                        if let Some(aid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            let (p, _) = store.asset_file_path(proj, aid)?;
+                            paths.push(JsonValue::Str(p.to_string_lossy().to_string()));
+                        }
+                    }
+                    if !paths.is_empty() {
+                        obj.insert("ref_images".into(), JsonValue::Array(paths));
+                        has_any = true;
+                    }
+                }
+                if let Some(vids) = item.get("ref_videos").and_then(JsonValue::as_array) {
+                    let mut paths = Vec::new();
+                    for v in vids {
+                        if let Some(aid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            let (p, _) = store.asset_file_path(proj, aid)?;
+                            paths.push(JsonValue::Str(p.to_string_lossy().to_string()));
+                        }
+                    }
+                    if !paths.is_empty() {
+                        obj.insert("ref_videos".into(), JsonValue::Array(paths));
+                        has_any = true;
+                    }
+                }
+                if has_any {
+                    cw_win_resolved_count += 1;
+                }
+                resolved_items.push(JsonValue::from_obj(obj));
+            }
+            if cw_win_resolved_count > 0 {
+                let cfg_path = PathBuf::from(format!("{}_cw_config.json", out_prefix.to_string_lossy()));
+                if out_prefix.parent().is_some_and(|p| !p.as_os_str().is_empty() && p.exists()) {
+                    let json_txt = JsonValue::Array(resolved_items).to_pretty_string();
+                    fs::write(&cfg_path, json_txt).map_err(|e| format!("write cw_config: {}", e))?;
+                }
+                args.push("--cw-config".into());
+                args.push(cfg_path.to_string_lossy().to_string());
+            }
+        }
+        let cw_tag = if cw_win_resolved_count > 0 {
+            format!("CW {}窓({}f/ov{}f/carry{}f/窓別{})", n_wins, cw_length, cw_overlap, cw_carry, cw_win_resolved_count)
+        } else {
+            format!("CW {}窓({}f/ov{}f/carry{}f)", n_wins, cw_length, cw_overlap, cw_carry)
+        };
         if summary.ends_with(']') {
             summary.pop();
             summary.push_str(&format!(" / {}]", cw_tag));
@@ -1272,6 +1349,9 @@ pub fn resolve_generation_plan(
             "cw_prompts".into(),
             JsonValue::Array(cw_prompts.into_iter().map(JsonValue::Str).collect()),
         );
+    }
+    if let Some(arr) = mp.get("cw_windows") {
+        eff_mp.insert("cw_windows".into(), arr.clone());
     }
     if let Some(gv_tid) = guide_video_take_id {
         eff_mp.insert("guide_video_take_id".into(), JsonValue::Str(gv_tid));

@@ -234,6 +234,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", ["api", "projects", pid, "preview-plan"]) => handle_preview_plan(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "enhance-prompt"]) => handle_enhance_prompt(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "generate"]) => handle_generate(&mut stream, pid, &req, &state),
+        ("POST", ["api", "projects", pid, "takes", "upload"]) => handle_upload_take_video(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "takes", "delete"]) => handle_delete_takes(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "extract-frame"]) => handle_extract_frame(&mut stream, pid, &req, &state),
         ("GET", ["api", "projects", pid, "sequence-edit"]) => handle_get_sequence_edit(&mut stream, pid, &state),
@@ -1462,6 +1463,260 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         JsonValue::Array(plan.args.into_iter().map(JsonValue::Str).collect()),
     );
     send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+pub(crate) struct UploadedTakeResult {
+    pub take: TakeRecord,
+    pub cut: CutRecord,
+    pub project_revision: u64,
+    pub adopted: bool,
+}
+
+pub(crate) fn create_uploaded_take_for_cut(
+    state: &AppState,
+    pid: &str,
+    cut_id_opt: Option<&str>,
+    cut_number_opt: Option<i32>,
+    src_video_path: &Path,
+    orig_filename: &str,
+    adopt: bool,
+    note_opt: Option<&str>,
+    expected_revision: Option<u64>,
+) -> Result<UploadedTakeResult, (u16, String)> {
+    // 1. Validate project, resolve cut strictly, check expected_revision, and obtain outputs_dir
+    let (resolved_cut_id, cut_number, cut_name, out_dir, take_id) = {
+        let st = state.store.lock().unwrap();
+        let proj = st.load_project(pid).map_err(|e| (404u16, e))?;
+        let cut = match (cut_id_opt.filter(|s| !s.trim().is_empty()), cut_number_opt) {
+            (Some(cid), Some(cnum)) => {
+                let by_id = proj.cuts.iter().find(|c| c.id == cid);
+                let by_num = proj.cuts.iter().find(|c| c.number == cnum);
+                match (by_id, by_num) {
+                    (Some(a), Some(b)) if a.id != b.id => {
+                        return Err((
+                            400,
+                            format!(
+                                "Ambiguous cut selector: cut_id='{}' (cut #{}) conflicts with cut_number={}",
+                                cid, a.number, cnum
+                            ),
+                        ));
+                    }
+                    (Some(a), _) => a.clone(),
+                    (None, _) => return Err((404, format!("Cut not found: {}", cid))),
+                }
+            }
+            (Some(cid), None) => proj
+                .cuts
+                .iter()
+                .find(|c| c.id == cid)
+                .cloned()
+                .ok_or_else(|| (404, format!("Cut not found: {}", cid)))?,
+            (None, Some(cnum)) => proj
+                .cuts
+                .iter()
+                .find(|c| c.number == cnum)
+                .cloned()
+                .ok_or_else(|| (404, format!("Cut #{} not found", cnum)))?,
+            (None, None) => {
+                let target_id = proj.last_selected_cut_id.as_deref();
+                target_id
+                    .and_then(|cid| proj.cuts.iter().find(|c| c.id == cid))
+                    .or_else(|| proj.cuts.first())
+                    .cloned()
+                    .ok_or_else(|| (400, "No cut available in project".to_string()))?
+            }
+        };
+        if let Some(exp) = expected_revision {
+            if cut.revision != exp {
+                return Err((
+                    409,
+                    format!(
+                        "conflict: cut revision changed (expected {}, current {})",
+                        exp, cut.revision
+                    ),
+                ));
+            }
+        }
+        let odir = st.outputs_dir(pid).map_err(|e| (500u16, e))?;
+        (cut.id, cut.number, cut.name, odir, make_unique_id("take"))
+    };
+
+    // 2. Ingest video outside store lock (ffprobe + preview remux/transcode + thumbnail)
+    let ext = Path::new(orig_filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4");
+    let ingested = media::ingest_uploaded_take_video(
+        &state.cfg,
+        src_video_path,
+        &out_dir,
+        &take_id,
+        ext,
+    )
+    .map_err(|e| (400u16, e))?;
+
+    let fps_usize = ingested.probe.fps.round().clamp(1.0, 120.0) as usize;
+    let frames_usize = if ingested.probe.nb_frames > 0 {
+        ingested.probe.nb_frames as usize
+    } else {
+        (ingested.probe.duration_sec * ingested.probe.fps).round().max(1.0) as usize
+    };
+    let label_note = note_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(orig_filename);
+
+    // 3. Persist TakeRecord & optionally adopt on cut under store lock
+    let st = state.store.lock().unwrap();
+    let mut proj = st.load_project(pid).map_err(|e| (404u16, e))?;
+    let Some(cidx) = proj.cuts.iter().position(|c| c.id == resolved_cut_id) else {
+        return Err((404, "Target cut was deleted during upload".to_string()));
+    };
+    if let Some(exp) = expected_revision {
+        if proj.cuts[cidx].revision != exp {
+            return Err((
+                409,
+                format!(
+                    "conflict: cut revision changed (expected {}, current {})",
+                    exp, proj.cuts[cidx].revision
+                ),
+            ));
+        }
+    }
+
+    let now = now_unix_secs();
+    let mut mp = JsonValue::obj();
+    mp.insert("source".into(), JsonValue::Str("uploaded".to_string()));
+    mp.insert("orig_filename".into(), JsonValue::Str(orig_filename.to_string()));
+    let take = TakeRecord {
+        id: take_id.clone(),
+        job_id: None,
+        cut_id: resolved_cut_id.clone(),
+        cut_number,
+        cut_name: cut_name.clone(),
+        created_at: now,
+        elapsed_sec: 0.0,
+        status: "done".to_string(),
+        error: None,
+        gpu_pci_bus: String::new(),
+        gpu_name: "外部アップロード".to_string(),
+        width: ingested.probe.width,
+        height: ingested.probe.height,
+        frames: frames_usize,
+        aligned_frames: frames_usize,
+        fps: fps_usize,
+        duration_mode: "seconds".to_string(),
+        duration_sec: (ingested.probe.duration_sec * 100.0).round() / 100.0,
+        seed: 0,
+        cfg: 1.0,
+        system_prompt_id: "none".to_string(),
+        system_prompt: String::new(),
+        prompt: label_note.to_string(),
+        enhanced_prompt: None,
+        negative_prompt: String::new(),
+        enhanced_negative_prompt: None,
+        auto_enhance: Some(false),
+        enhance_style: None,
+        param_mode: "uploaded".to_string(),
+        priority: "uploaded".to_string(),
+        manual_params: JsonValue::from_obj(mp),
+        audio_mode: if ingested.probe.has_audio { "lock".to_string() } else { "auto".to_string() },
+        resolved_model: "uploaded".to_string(),
+        resolved_lora: orig_filename.to_string(),
+        resolved_args: Vec::new(),
+        assets: TakeAssets::default(),
+        link_source: None,
+        last_key_link_source: None,
+        video_preview: Some(ingested.preview_name),
+        video_master: Some(ingested.master_name),
+        audio_wav: None,
+        thumb: ingested.thumb_name,
+    };
+
+    proj.takes.push(take.clone());
+    if adopt {
+        proj.cuts[cidx].active_take_id = Some(take_id.clone());
+        proj.cuts[cidx].adopted = true;
+    }
+    proj.touch_cut(cidx, now);
+    proj.last_selected_cut_id = Some(resolved_cut_id);
+    let cut_out = proj.cuts[cidx].clone();
+    let proj_rev = proj.revision;
+    st.save_project(&proj).map_err(|e| (500u16, e))?;
+
+    Ok(UploadedTakeResult {
+        take,
+        cut: cut_out,
+        project_revision: proj_rev,
+        adopted: adopt,
+    })
+}
+
+fn handle_upload_take_video(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let orig_name = req
+        .headers
+        .get("x-filename")
+        .map(|s| http::percent_decode(s))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "corrected_video.mp4".to_string());
+    let cut_id = req.query.get("cut_id").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+    let cut_number = req
+        .query
+        .get("cut_number")
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    let adopt = parse_query_bool(req, "adopt", true);
+    let note = req
+        .query
+        .get("note")
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let expected_rev = req
+        .headers
+        .get("x-expected-revision")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let mut fallback_tmp: Option<PathBuf> = None;
+    let src_path = if let Some(ref bf) = req.body_file {
+        bf.clone()
+    } else if !req.body.is_empty() {
+        let tp = std::env::temp_dir().join(format!("{}.upload", make_unique_id("upvid")));
+        if let Err(e) = fs::write(&tp, &req.body) {
+            send_error(stream, 500, &format!("write temp upload: {}", e));
+            return;
+        }
+        fallback_tmp = Some(tp.clone());
+        tp
+    } else {
+        send_error(stream, 400, "動画ファイルが送信されていません");
+        return;
+    };
+
+    let res = create_uploaded_take_for_cut(
+        state,
+        pid,
+        cut_id,
+        cut_number,
+        &src_path,
+        &orig_name,
+        adopt,
+        note,
+        expected_rev,
+    );
+    if let Some(tp) = fallback_tmp {
+        let _ = fs::remove_file(tp);
+    }
+    match res {
+        Ok(up) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("take".into(), up.take.to_json());
+            m.insert("cut".into(), up.cut.to_json());
+            m.insert("adopted".into(), JsonValue::Bool(up.adopted));
+            m.insert("project_revision".into(), JsonValue::Number(up.project_revision as f64));
+            send_json(stream, 201, &JsonValue::from_obj(m));
+        }
+        Err((code, msg)) => send_error(stream, code, &msg),
+    }
 }
 
 pub(crate) fn submit_generation_job(

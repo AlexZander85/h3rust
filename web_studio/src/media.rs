@@ -13,7 +13,10 @@ pub struct VideoProbe {
     pub fps: f64,
     pub duration_sec: f64,
     pub nb_frames: u64,
+    pub has_video: bool,
     pub has_audio: bool,
+    pub video_codec: String,
+    pub pix_fmt: String,
 }
 
 pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
@@ -23,14 +26,17 @@ pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
         fps: 24.0,
         duration_sec: 5.0,
         nb_frames: 120,
+        has_video: false,
         has_audio: false,
+        video_codec: String::new(),
+        pix_fmt: String::new(),
     };
     let Ok(out) = Command::new(&cfg.ffprobe_exe)
         .args([
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height,r_frame_rate,nb_frames,duration:format=duration",
+            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,duration:format=duration",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -51,8 +57,20 @@ pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
         match k {
             "codec_type" => {
                 cur_type = v.to_string();
-                if v == "audio" {
+                if v == "video" {
+                    res.has_video = true;
+                } else if v == "audio" {
                     res.has_audio = true;
+                }
+            }
+            "codec_name" if cur_type == "video" => {
+                if res.video_codec.is_empty() {
+                    res.video_codec = v.to_ascii_lowercase();
+                }
+            }
+            "pix_fmt" if cur_type == "video" => {
+                if res.pix_fmt.is_empty() {
+                    res.pix_fmt = v.to_ascii_lowercase();
                 }
             }
             "width" if cur_type == "video" => {
@@ -116,6 +134,107 @@ pub fn make_thumbnail(cfg: &AppConfig, src_video: &Path, dst_jpg: &Path) -> Resu
         return Err(String::from_utf8_lossy(&out.stderr).to_string());
     }
     Ok(())
+}
+
+pub struct IngestedTakeVideo {
+    pub master_name: String,
+    pub preview_name: String,
+    pub thumb_name: Option<String>,
+    pub probe: VideoProbe,
+}
+
+/// Ingest an externally edited/corrected video into `out_dir` as a take:
+/// preserves untouched master, creates a browser-playable 8-bit 4:2:0 H.264 preview, and extracts a thumbnail.
+pub fn ingest_uploaded_take_video(
+    cfg: &AppConfig,
+    src_video: &Path,
+    out_dir: &Path,
+    take_id: &str,
+    orig_ext: &str,
+) -> Result<IngestedTakeVideo, String> {
+    let probe = probe_video(cfg, src_video);
+    if !probe.has_video || probe.width == 0 || probe.height == 0 {
+        return Err("有効な動画ストリームが検出できませんでした（MP4 / MOV / WEBM / MKV 等を指定してください）".to_string());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir outputs: {}", e))?;
+
+    let clean_ext = orig_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let master_ext = match clean_ext.as_str() {
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => clean_ext.as_str(),
+        _ => "mp4",
+    };
+    let master_name = format!("{}_master.{}", take_id, master_ext);
+    let master_path = out_dir.join(&master_name);
+    fs::copy(src_video, &master_path).map_err(|e| format!("copy master video: {}", e))?;
+
+    let preview_name = format!("{}_preview_8bit420.mp4", take_id);
+    let preview_path = out_dir.join(&preview_name);
+    let browser_safe_h264 = master_ext == "mp4"
+        && probe.video_codec == "h264"
+        && (probe.pix_fmt == "yuv420p" || probe.pix_fmt == "yuvj420p");
+
+    let remux_ok = if browser_safe_h264 {
+        Command::new(&cfg.ffmpeg_exe)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&master_path)
+            .args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"])
+            .arg(&preview_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !remux_ok {
+        let mut cmd = Command::new(&cfg.ffmpeg_exe);
+        cmd.args(["-y", "-v", "error", "-i"])
+            .arg(&master_path)
+            .args([
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-crf", "18",
+                "-preset", "veryfast",
+                "-movflags", "+faststart",
+            ]);
+        if probe.has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        } else {
+            cmd.arg("-an");
+        }
+        let out = cmd
+            .arg(&preview_path)
+            .output()
+            .map_err(|e| format!("ffmpeg preview transcode: {}", e))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&master_path);
+            let _ = fs::remove_file(&preview_path);
+            return Err(format!(
+                "プレビュー変換に失敗しました: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+
+    let thumb_file = format!("{}_thumb.jpg", take_id);
+    let thumb_path = out_dir.join(&thumb_file);
+    let thumb_name = if make_thumbnail(cfg, &preview_path, &thumb_path).is_ok() {
+        Some(thumb_file)
+    } else {
+        None
+    };
+
+    Ok(IngestedTakeVideo {
+        master_name,
+        preview_name,
+        thumb_name,
+        probe,
+    })
 }
 
 pub struct ExtractedFrame {
