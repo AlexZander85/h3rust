@@ -92,7 +92,7 @@
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
 | `list_presets` | システムプロンプト、自動プロファイル、モデル／LoRA 一覧、音声・強化モードを取得 | なし |
-| `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames` (通常 `5..362`、Context Windows 有効時 `〜1569`), `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`\|`max_quality`), `model`, `lora`, `lora_strength`, `lora_mode`, `extra_lora`, `extra_lora_strength`, `extra_lora_mode`, `extra_loras`, `context_windows` (`off`\|`auto`\|`on`, 既定 `off`), `cw_length` (`209`), `cw_overlap` (`39`), `cw_carry` (`22`), `cw_seq_steps`, `cw_prompts`, `guide_video_take_id`, `guide_video_frames` (`22`), `seed_manual_from_auto`, `manual_params` |
+| `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames` (通常 `5..362`、Context Windows 有効時 `〜1569`), `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`\|`max_quality`), `model`, `lora`, `lora_strength`, `lora_mode`, `extra_lora`, `extra_lora_strength`, `extra_lora_mode`, `extra_loras`, `context_windows` (`off`\|`auto`\|`on`, 既定 `off`), `cw_length` (`209`), `cw_overlap` (`39`), `cw_carry` (`22`), `cw_seq_steps`, `cw_prompts`, `cw_windows` (`[{prompt, ref_images, ref_videos}]`), `guide_video_take_id`, `guide_video_frames` (`22`), `seed_manual_from_auto`, `manual_params` |
 | `set_cut_materials` | キーフレーム（開始／終了／任意コマ `keys`）・参照画像・参照動画・音声を設定／追加／有効化・無効化／抽出／クリア | `slot` (`first_key`\|`last_key`\|`keys`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`enable`\|`disable`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `frame_idx`, `index`, `indices`, `strength` (既定 `1.0`), `keys`, `source_take_id`, `extract_mode`, `time_sec`, `audio_mode` |
 | `asset_prompt` | キーフレーム／参照画像／効果音ごとの生成プロンプト・ネガティブプロンプトを取得／設定（省略で取得） | `project_id`, `asset_id` (必須), `prompt`, `negative_prompt` |
 
@@ -100,7 +100,7 @@
 
 - `slot: "keys"` では 0 始まりの任意コマ番号 `frame_idx` に何枚でもキーフレームを配置できます（カットの実尺 `17k+5` コマ以上の `frame_idx` はエラー。同一 `frame_idx` の重複のみ禁止し、参照画像 `<Picture 1>` との同一画像併用は許可されます）。
 - `param_mode: "auto"` のままでも、`model`（`"auto"` / `"ref2va"` / `"fl2va"` / `diffusion_models` 配下の任意の `.safetensors` ファイル名）、`lora`（`"auto"` / `"none"` / LoRA ファイル名）、`extra_lora` / `extra_loras`（Turbo LoRA に追加併用するスタイル／モーション系 LoRA）をトップレベルまたは `manual_params` で指定できます。利用可能なファイル名は `list_presets` で確認できます。
-- 長尺の連続カットを撮る場合のみ `context_windows: "auto"` または `"on"` を指定します（既定 `"off"` で通常 362f 上限、有効時は 1569f まで対応。`cw_length`/`cw_overlap`/`cw_carry`/`cw_seq_steps`/`cw_prompts` で微調整可能）。また `guide_video_take_id`（＋ `guide_video_frames` 既定 `22`）で前カットの完了テイク末尾の映像＋音声を連続アンカーとして引き継げます。
+- 長尺の連続カットを撮る場合のみ `context_windows: "auto"` または `"on"` を指定します（既定 `"off"` で通常 362f 上限、有効時は 1569f まで対応。`cw_length`/`cw_overlap`/`cw_carry`/`cw_seq_steps`/`cw_prompts`、および窓ごとの `cw_windows: [{"prompt":"...","ref_images":[asset_id...],"ref_videos":[asset_id...]}]` で個別制御可能）。また `guide_video_take_id`（＋ `guide_video_frames` 既定 `22`）で前カットの完了テイク末尾の映像＋音声を連続アンカーとして引き継げます。
 - `param_mode` を `"auto"` から `"manual"` へ切り替えると、現在の自動設定内容が `manual_params` の初期値に自動反映されます。
 - `first_key` に `action: "extract_prev_cut_last"` を指定すると前カットの最終フレームを、`last_key` に `action: "extract_next_cut_first"` を指定すると次カットの先頭フレームを自動抽出して設定します。
 
@@ -110,9 +110,10 @@
 |---|---|---|
 | `generate_video` | 動画生成を実行（同期待機または GPU 別キュー投入） | `project_id`, `cut_id` / `cut_number`, `mode` (`queue`\|`sync`, 既定 `queue`), `gpu_pci_bus`, `keep_model`, `rdna4_fast_mode`, `auto_enhance`, `enhance_style`, `seed`, `cfg`, `priority`, `model`, `lora`, `lora_strength`, `lora_mode`, `extra_lora`, `extra_lora_strength`, `extra_lora_mode`, `extra_loras`, `prompt`, `negative_prompt`, `timeout_sec` |
 | `get_queue` | GPU ごとの実行中・待機中・完了報告一覧、または指定 `job_id` の詳細を取得（サーバー再起動後は永続テイクから `job_id` または `take_id` で照会可能。`resolved_by: "job_id" \| "take_id"` を明示し、旧データの未保存 `job_id` は `null` のまま返却） | `gpu_pci_bus`, `job_id` |
-| `cancel_generation` | 指定ジョブのキャンセル、または待機中キューの一括キャンセル | `job_id`, `clear_waiting`, `gpu_pci_bus` |
+| `cancel_generation` | 指定ジョブのキャンセル、または待機中キューのキャンセル（`clear_waiting: true` 時は `gpu_pci_bus` または `all: true` が必須） | `job_id`, `clear_waiting`, `gpu_pci_bus`, `all` |
 
-- キューは `gpu_pci_bus` ごとに独立して動作するため、異なる GPU へ投入したジョブは並列実行されます。
+- キューは全プロジェクト共通で `gpu_pci_bus` ごとに独立して動作するため、異なる GPU へ投入したジョブは並列実行されます。
+- 各ジョブには `project_name`・`started_at`（実行開始時刻）と、実行開始からのリアルタイム経過秒 `elapsed_sec` が返ります。
 
 ### 3-5. 履歴・ダウンロード・連続レンダリング
 
@@ -120,14 +121,16 @@
 |---|---|---|
 | `list_takes` | 生成履歴の一覧を取得（既定 `detail='summary'` で軽量サマリーのみ返却。詳細が必要な場合は `detail='full'` または `fields` / `take_id` を指定） | `project_id`, `take_id`, `cut_id` / `cut_number`, `status`, `detail` (`summary`\|`full`), `fields`, `limit` |
 | `select_take` | 履歴から採用テイクを更新（既定ではカット設定を上書きしない。採用変更／設定復元時は対象カットの `revision`・`updated_at` も更新） | `project_id`, `take_id` (必須), `expected_revision`, `expected_updated_at`, `adopt` (既定 `true`), `restore_settings` (既定 `false`) |
+| `upload_take_video` | 外部で補正・編集した動画ファイルを完了済みテイクとして登録し、任意でそのカットの採用動画に設定 | `project_id`, `cut_id` / `cut_number`, `file_path` / `data_base64`, `filename`, `adopt` (既定 `true`), `note`, `expected_revision` |
 | `delete_takes` | 履歴を削除（採用中・実行中・待機中の履歴は自動保護） | `project_id`, `take_ids` (必須) |
 | `download_media` | 生成動画・音声・サムネイル・素材・連続レンダリング動画を取得／ローカル保存 | `project_id`, `target` (`take_video_preview`\|`take_video_master`\|`take_audio`\|`take_thumb`\|`asset`\|`render`), `take_id` / `asset_id` / `render_id`, `save_to`, `include_base64` (10 MiB 以下のみ) |
 | `sequence_edit` | 連続レンダリングのカット別トリム（開始・終了秒）・フィット方式（`pad` / `crop`）と外部動画差し込みを参照・編集（`action: "get"` でも `cut_id` / `cut_number` / `cut_numbers` 絞り込み対応） | `project_id`, `expected_revision`, `expected_updated_at`, `action` (`get`\|`set_cut`\|`add_insert`\|`update_insert`\|`remove_insert`), `cut_id` / `cut_number` / `cut_numbers`, `clear`, `insert_id`, `file_path` / `asset_id` / `data_base64`, `filename`, `name`, `position` (`opening`\|`after_cut`\|`ending`), `after_cut_id` / `after_cut_number`, `order`, `enabled`, `trim_start_sec`, `trim_end_sec`, `fit_mode` (`pad`\|`crop`) |
-| `render_sequence` | `start_cut`〜`end_cut` の採用カットと有効な外部差し込み動画をプロジェクト出力サイズ・FPS・保存済みトリム／Pad・Crop 設定で連結 | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `include_inserts` (既定 `true`), `width`, `height`, `fps`, `out_overrides`, `save_to` |
+| `render_sequence` | `start_cut`〜`end_cut` の採用カットと有効な外部差し込み動画をプロジェクト出力サイズ・FPS・保存済みトリム／Pad・Crop 設定で連結（採用カットの動画欠損・未選択・原本欠損時はエラー停止。未撮影カットを飛ばす場合は `allow_unshot: true` を明示指定） | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `include_inserts` (既定 `true`), `allow_unshot` (既定 `false`), `width`, `height`, `fps`, `out_overrides`, `save_to` |
 | `list_renders` | 連続レンダリング済み動画の一覧・パス・ダウンロード URL を取得 | `project_id` |
 | `delete_render` | 連続レンダリング済み動画を削除 | `project_id`, `render_id` (必須) |
 
-### 3-6. 旧クライアントからの移行上の注意
+### 3-6. 旧クライアントからの移行・安全な運用の注意
+- **書き込み・生成・削除系ツールでの `project_id` 必須化**：別チャット・別タブのセッション誤爆を防ぐため、`create_cut` / `update_cut` / `delete_cut` / `configure_cut` / `set_cut_materials` / `generate_video` / `upload_take_video` / `select_take` / `delete_takes` / `render_sequence` / `delete_render`、および `project_details`・`cut_details`・`asset_prompt`・`sequence_edit` の書き込み時は明示的な `project_id` 指定が必須です（読み取り専用呼び出しは引き続きセッション選択プロジェクトへフォールバック可能）。
 - **応答形式**：トークン削減のため `structuredContent` の重複送信は廃止されています。常に `result.content[0].text` を JSON としてパースしてください。
 - **`list_cuts` の既定省略と `null` の違い**：既定の `list_cuts` は軽量化のため未撮影カットの `active_take_id` キー自体を省略し、`settings` も含みません（`fields` で明示指定した場合は未設定でも `null` を返します）。既存コードでは `cut.get("active_take_id")` を使うか、必要なキーを明示してください。
   - 例：`list_cuts(cut_numbers=[2,3], fields=["number","active_take_id","completed_take_count","settings","revision","updated_at"])`

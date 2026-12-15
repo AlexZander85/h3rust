@@ -282,6 +282,14 @@ pub enum Fp8PvMode {
     Fp8QkPvDetailBf16,
 }
 
+/// Optional per-window overrides for Context Windows mode (`--cw-config <json>`).
+#[derive(Clone, Default)]
+pub struct CwWindowOverride {
+    pub prompt: Option<String>,
+    pub ref_images: Vec<String>,
+    pub ref_videos: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct CutRequest {
     pub id: String,
@@ -330,6 +338,7 @@ pub struct CutRequest {
     pub cw_carry_frames: usize,               // carried anchor frames during sequential phase (default 22)
     pub cw_seq_steps: Option<usize>,          // optional sequential step count (None = auto from total_steps)
     pub cw_prompts: Vec<String>,              // optional per-window prompts (empty = share `prompt`)
+    pub cw_windows: Vec<CwWindowOverride>,    // optional per-window prompt/ref_images/ref_videos (--cw-config)
     pub dialogue_wav: Option<String>,         // dialogue audio anchored at frame 0 (AddGuide)
     pub lock_audio_wav: Option<String>,       // locked target audio latent (EP07H3LockAudio: noise_mask=0, t_a=1.0)
     pub ref_audios: Vec<String>,              // optional standalone reference audio (up to 3)
@@ -449,6 +458,7 @@ impl Default for CutRequest {
             cw_carry_frames: context_window::DEFAULT_CW_CARRY,
             cw_seq_steps: None,
             cw_prompts: Vec::new(),
+            cw_windows: Vec::new(),
             dialogue_wav: None,
             lock_audio_wav: None,
             ref_audios: Vec::new(),
@@ -494,8 +504,10 @@ struct PreparedCut {
     qwen_pos_bf16: Vec<u8>,
     text_len_pos: usize,
     tags_pos: Vec<i32>,
-    /// Optional per-window Qwen3-VL embeddings when `context_windows` + `cw_prompts` are used
+    /// Optional per-window Qwen3-VL embeddings when `context_windows` is active
     window_qwen_pos: Vec<(Vec<u8>, usize, Vec<i32>)>,
+    /// Optional per-window DiT RefBlocks when `--cw-config` specifies per-window ref_images/ref_videos
+    window_refs: Vec<Vec<RefBlock>>,
     /// Optional negative prompt conditioning when cfg > 1.0
     qwen_neg_bf16: Option<Vec<u8>>,
     text_len_neg: usize,
@@ -1263,6 +1275,7 @@ struct MediaPreparedCut {
     audio_t: usize,
     prompt_segments: Vec<PromptSegment>,
     window_prompt_segments: Vec<Vec<PromptSegment>>,
+    window_refs: Vec<Vec<RefBlock>>,
     keyframes: Vec<KeyframeCond>,
     refs: Vec<RefBlock>,
     cond_video_rows: Vec<f32>,
@@ -1462,14 +1475,241 @@ fn prepare_cut_media(
         Some(ref wins) => vec![Vec::new(); wins.len()],
         None => Vec::new(),
     };
+    let mut window_refs: Vec<Vec<RefBlock>> = Vec::new();
     let mut keyframes: Vec<KeyframeCond> = Vec::new();
     let mut refs: Vec<RefBlock> = Vec::new();
 
+    let has_per_window_media = cw_windows.is_some()
+        && req
+            .cw_windows
+            .iter()
+            .any(|o| !o.ref_images.is_empty() || !o.ref_videos.is_empty());
+
     let has_ref_items = !req.ref_images.is_empty()
         || !req.ref_videos.is_empty()
-        || !req.ref_audios.is_empty();
+        || !req.ref_audios.is_empty()
+        || has_per_window_media;
 
-    if has_ref_items {
+    if has_per_window_media {
+        let wins = cw_windows.as_ref().unwrap();
+        window_refs = (0..wins.len()).map(|_| Vec::new()).collect();
+
+        // Pre-encode global ref_videos once only if at least one window falls back to global ref_videos
+        let any_win_needs_global_vid = !req.ref_videos.is_empty()
+            && (0..wins.len()).any(|wi| {
+                req.cw_windows
+                    .get(wi)
+                    .map(|o| o.ref_videos.is_empty())
+                    .unwrap_or(true)
+            });
+        let mut global_vid_cache: Vec<(Vec<f32>, usize, usize, usize, RefBlock, bool)> = Vec::new();
+        if any_win_needs_global_vid {
+            for (v_i, vid_path) in req.ref_videos.iter().enumerate() {
+                let paired_audio = req
+                    .ref_video_audios
+                    .iter()
+                    .find(|(idx, _)| *idx == v_i + 1)
+                    .map(|(_, p)| p.as_str());
+                let (vw, vh) = probe_image_size(vid_path)?;
+                let (mut cw, mut ch) = adapt_canvas(vw, vh);
+                if vw * vh < cw * ch {
+                    cw = CANVAS_MULTIPLE.max((vw as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                    ch = CANVAS_MULTIPLE.max((vh as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                }
+                if req.previz_scale > 0.0 && req.previz_scale < 0.999 {
+                    let (sw, sh) = scale_previz_dims(cw, ch, req.previz_scale);
+                    cw = sw;
+                    ch = sh;
+                }
+                let (mut frames_rgb, raw_n) =
+                    load_video_rgb_f32_fps(vid_path, cw, ch, req.fps as f64, frame_count, false)?;
+                if raw_n < 5 {
+                    return Err(format!("Reference video '{}' has only {} frames (minimum 5)", vid_path, raw_n));
+                }
+                let n = align_frame_count_down(raw_n.min(frame_count));
+                frames_rgb.truncate(n * cw * ch * 3);
+                let vv = vvae.ok_or("Video VAE required for --ref-video")?;
+                let (z, zt, zh, zw) = vv.encode_video(ctx, &frames_rgb, n, ch, cw);
+                let (aud_lat, rt) = if let (Some(ap), Some(av)) = (paired_audio, avae) {
+                    let (l, r) = load_audio_stereo_32khz(ap, None)?;
+                    let (az, at) = av.encode_audio(ctx, &l, &r);
+                    (Some(az), at)
+                } else {
+                    (None, 0)
+                };
+                global_vid_cache.push((
+                    frames_rgb,
+                    n,
+                    cw,
+                    ch,
+                    RefBlock::VideoAudio {
+                        latent: z,
+                        vt: zt,
+                        lh: zh,
+                        lw: zw,
+                        audio_latent: aud_lat,
+                        rt,
+                    },
+                    paired_audio.is_some(),
+                ));
+            }
+        }
+
+        // Pre-encode global standalone ref_audios once
+        let mut global_aud_blocks: Vec<RefBlock> = Vec::new();
+        for aud_path in &req.ref_audios {
+            if let Some(av) = avae {
+                let (l, r) = load_audio_stereo_32khz(aud_path, None)?;
+                let (az, at) = av.encode_audio(ctx, &l, &r);
+                global_aud_blocks.push(RefBlock::Audio { audio_latent: az, rt: at });
+            }
+        }
+
+        let denom = frame_count.max(1) as f64;
+        for (wi, w) in wins.iter().enumerate() {
+            let ov = req.cw_windows.get(wi);
+            let win_imgs: &[String] = ov
+                .filter(|o| !o.ref_images.is_empty())
+                .map(|o| o.ref_images.as_slice())
+                .unwrap_or(req.ref_images.as_slice());
+            let mut pic_idx = 0usize;
+            let mut vid_idx = 0usize;
+            let mut aud_idx = 0usize;
+
+            for img_path in win_imgs.iter().take(9) {
+                pic_idx += 1;
+                let (orig_w, orig_h) = probe_image_size(img_path)?;
+                let scale = if req.ref_image_size == "max" {
+                    (REF_IMAGE_SHORT_EDGE / orig_w.min(orig_h) as f64).min(1.0)
+                } else {
+                    (((req.width * req.height) as f64 / (orig_w * orig_h) as f64).sqrt()).min(1.0)
+                };
+                let tw = CANVAS_MULTIPLE
+                    .max((orig_w as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                let th = CANVAS_MULTIPLE
+                    .max((orig_h as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                let key = (img_path.clone(), tw, th);
+                let (latent, rgb) = if let Some(hit) = cache.ref_images.get(&key) {
+                    hit.clone()
+                } else {
+                    let (rgb, rw, rh) = load_image_rgb_f32(img_path, Some(tw), Some(th), false)?;
+                    let lat = if let Some(vv) = vvae {
+                        let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                        assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                        z
+                    } else {
+                        Vec::new()
+                    };
+                    cache.ref_images.insert(key, (lat.clone(), rgb.clone()));
+                    (lat, rgb)
+                };
+                window_prompt_segments[wi].push(PromptSegment::Text(format!("<Picture {}>: ", pic_idx)));
+                window_prompt_segments[wi].push(PromptSegment::Vision(VisionBlockInput {
+                    frames_hwc: rgb,
+                    num_frames: 1,
+                    height: th,
+                    width: tw,
+                }));
+                if !latent.is_empty() {
+                    window_refs[wi].push(RefBlock::Image {
+                        latent,
+                        lh: th / 16,
+                        lw: tw / 16,
+                    });
+                }
+            }
+
+            let custom_vids: &[String] = ov
+                .filter(|o| !o.ref_videos.is_empty())
+                .map(|o| o.ref_videos.as_slice())
+                .unwrap_or(&[]);
+            if !custom_vids.is_empty() {
+                let win_frames = (w.f_end - w.f_start).max(5);
+                for vid_path in custom_vids.iter().take(3) {
+                    vid_idx += 1;
+                    let (vw, vh) = probe_image_size(vid_path)?;
+                    let (mut cw, mut ch) = adapt_canvas(vw, vh);
+                    if vw * vh < cw * ch {
+                        cw = CANVAS_MULTIPLE.max((vw as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                        ch = CANVAS_MULTIPLE.max((vh as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                    }
+                    if req.previz_scale > 0.0 && req.previz_scale < 0.999 {
+                        let (sw, sh) = scale_previz_dims(cw, ch, req.previz_scale);
+                        cw = sw;
+                        ch = sh;
+                    }
+                    let (mut frames_rgb, raw_n) =
+                        load_video_rgb_f32_fps(vid_path, cw, ch, req.fps as f64, win_frames, false)?;
+                    if raw_n < 5 {
+                        return Err(format!("Window #{} ref_video '{}' has only {} frames", wi + 1, vid_path, raw_n));
+                    }
+                    let n = align_frame_count_down(raw_n.min(win_frames));
+                    frames_rgb.truncate(n * cw * ch * 3);
+                    append_ref_video_qwen_segments(
+                        &mut window_prompt_segments[wi],
+                        vid_idx,
+                        &frames_rgb,
+                        cw,
+                        ch,
+                        req.fps,
+                        0,
+                        n,
+                    );
+                    if let Some(vv) = vvae {
+                        let (z, zt, zh, zw) = vv.encode_video(ctx, &frames_rgb, n, ch, cw);
+                        window_refs[wi].push(RefBlock::VideoAudio {
+                            latent: z,
+                            vt: zt,
+                            lh: zh,
+                            lw: zw,
+                            audio_latent: None,
+                            rt: 0,
+                        });
+                    }
+                }
+            } else {
+                let r0 = (w.f_start as f64 / denom).clamp(0.0, 1.0);
+                let r1 = (w.f_end as f64 / denom).clamp(r0, 1.0);
+                for (frames_rgb, n, cw, ch, ref_blk, has_pa) in &global_vid_cache {
+                    vid_idx += 1;
+                    if *has_pa {
+                        aud_idx += 1;
+                        window_prompt_segments[wi].push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+                    }
+                    let f_lo = ((*n as f64 * r0).floor() as usize).min(n.saturating_sub(1));
+                    let f_hi = ((*n as f64 * r1).ceil() as usize).clamp(f_lo + 1, *n);
+                    append_ref_video_qwen_segments(
+                        &mut window_prompt_segments[wi],
+                        vid_idx,
+                        frames_rgb,
+                        *cw,
+                        *ch,
+                        req.fps,
+                        f_lo,
+                        f_hi,
+                    );
+                    let sliced = context_window::slice_refs_for_window(
+                        std::slice::from_ref(ref_blk),
+                        w.f_start,
+                        w.f_end,
+                        frame_count,
+                    );
+                    window_refs[wi].extend(sliced);
+                }
+            }
+
+            for ab in &global_aud_blocks {
+                aud_idx += 1;
+                window_prompt_segments[wi].push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+                if let RefBlock::Audio { audio_latent, rt } = ab {
+                    window_refs[wi].push(RefBlock::Audio {
+                        audio_latent: audio_latent.clone(),
+                        rt: *rt,
+                    });
+                }
+            }
+        }
+    } else if has_ref_items {
         // Ref2VA presentation order (matches MiniMaxH3ReferenceToVideo + MiniMaxH3Tokenizer):
         //   1. ref_images -> "<Picture i>: " <vision>
         //   2. ref_videos -> optional "<Audio j>: ", then "<Video k>: " <T.T seconds> <vision 2-frame>...
@@ -2045,12 +2285,20 @@ fn prepare_cut_media(
         prompt_segments.push(PromptSegment::Text(req.prompt.clone()));
     } else {
         for (wi, wsegs) in window_prompt_segments.iter_mut().enumerate() {
-            let wp = if !req.cw_prompts.is_empty() {
-                &req.cw_prompts[wi.min(req.cw_prompts.len() - 1)]
-            } else {
-                &req.prompt
-            };
-            wsegs.push(PromptSegment::Text(wp.clone()));
+            let wp = req
+                .cw_windows
+                .get(wi)
+                .and_then(|o| o.prompt.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if !req.cw_prompts.is_empty() {
+                        Some(req.cw_prompts[wi.min(req.cw_prompts.len() - 1)].as_str())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(req.prompt.as_str());
+            wsegs.push(PromptSegment::Text(wp.to_string()));
         }
     }
 
@@ -2072,6 +2320,7 @@ fn prepare_cut_media(
         audio_t,
         prompt_segments,
         window_prompt_segments,
+        window_refs,
         keyframes,
         refs,
         cond_video_rows,
@@ -2139,6 +2388,7 @@ fn encode_cut_qwen(
         text_len_pos,
         tags_pos,
         window_qwen_pos,
+        window_refs: m.window_refs,
         qwen_neg_bf16,
         text_len_neg,
         tags_neg,
@@ -2284,12 +2534,16 @@ fn sample_cut_context_windows(
             w.v_len,
             w.a_len,
         );
-        let refs_w = context_window::slice_refs_for_window(
-            &prep.refs,
-            w.f_start,
-            w.f_end,
-            prep.frame_count,
-        );
+        let refs_w = if wi < prep.window_refs.len() && !prep.window_refs[wi].is_empty() {
+            context_window::slice_refs_for_window(&prep.window_refs[wi], 0, w.f_end - w.f_start, w.f_end - w.f_start)
+        } else {
+            context_window::slice_refs_for_window(
+                &prep.refs,
+                w.f_start,
+                w.f_end,
+                prep.frame_count,
+            )
+        };
         let (cond_v, cond_a) = build_cond_rows(
             &kf_w,
             &refs_w,
@@ -3821,6 +4075,7 @@ fn run_cuts_with_cache_inner(
                         text_len_pos: payload.text_len_pos,
                         tags_pos: payload.tags_pos,
                         window_qwen_pos: Vec::new(),
+                        window_refs: Vec::new(),
                         qwen_neg_bf16: payload.qwen_neg_bf16,
                         text_len_neg: payload.text_len_neg,
                         tags_neg: payload.tags_neg,
@@ -3881,6 +4136,9 @@ fn run_cuts_with_cache_inner(
                 || c.last_key.is_some()
                 || !c.guide_keys.is_empty()
                 || c.guide_video.is_some()
+                || c.cw_windows
+                    .iter()
+                    .any(|w| !w.ref_images.is_empty() || !w.ref_videos.is_empty())
         });
         let need_avae_enc = miss_entries.iter().any(|(_, c, _)| {
             let (_, _, audio_t) = temporal_shape(c.frames, c.fps);

@@ -38,6 +38,13 @@ pub(crate) struct AppState {
 
 fn main() {
     let cfg = Arc::new(AppConfig::load());
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    // Bind the listening socket BEFORE touching studio_data / remote_jobs so a duplicate launch
+    // fails fast on port conflict without interrupting or wiping an active Studio instance (A06).
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
+        eprintln!("[ERROR] Failed to bind {}: {}", addr, e);
+        std::process::exit(1);
+    });
     let store = ProjectStore::new(&cfg.data_dir).unwrap_or_else(|e| {
         eprintln!("[ERROR] Failed to initialize studio_data: {}", e);
         std::process::exit(1);
@@ -52,12 +59,6 @@ fn main() {
         store: Arc::new(Mutex::new(store)),
         jobs: JobManager::new(),
         mcp: Arc::new(mcp::McpState::new()),
-    });
-
-    let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
-        eprintln!("[ERROR] Failed to bind {}: {}", addr, e);
-        std::process::exit(1);
     });
 
     println!("============================================================================");
@@ -234,6 +235,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", ["api", "projects", pid, "preview-plan"]) => handle_preview_plan(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "enhance-prompt"]) => handle_enhance_prompt(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "generate"]) => handle_generate(&mut stream, pid, &req, &state),
+        ("POST", ["api", "projects", pid, "takes", "upload"]) => handle_upload_take_video(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "takes", "delete"]) => handle_delete_takes(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "extract-frame"]) => handle_extract_frame(&mut stream, pid, &req, &state),
         ("GET", ["api", "projects", pid, "sequence-edit"]) => handle_get_sequence_edit(&mut stream, pid, &state),
@@ -244,11 +246,30 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &state.jobs.queue_snapshot_json());
         }
         ("POST", ["api", "queue", "clear"]) => {
-            let body = parse_body_json(&req).ok();
+            let body = if req.body.is_empty() {
+                JsonValue::from_obj(JsonValue::obj())
+            } else {
+                match parse_body_json(&req) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        send_error(&mut stream, 400, &format!("invalid JSON body: {}", e));
+                        return;
+                    }
+                }
+            };
             let target_gpu = body
-                .as_ref()
-                .and_then(|b| b.get_str("gpu_pci_bus"))
-                .filter(|s| !s.trim().is_empty());
+                .get_str("gpu_pci_bus")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let clear_all = body.get_bool("all").unwrap_or(false);
+            if target_gpu.is_none() && !clear_all {
+                send_error(
+                    &mut stream,
+                    400,
+                    "Specify gpu_pci_bus or set all=true to clear all waiting queues",
+                );
+                return;
+            }
             let cleared = state.jobs.cancel_all_queued(&state.store, target_gpu);
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
@@ -439,31 +460,7 @@ fn handle_get_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
     match st.load_project(pid) {
         Ok(mut p) => {
             p.cuts.sort_by_key(|c| c.number);
-            // Ensure each cut's active_take_id falls back to its latest completed take if unset/missing
-            let mut repaired_cut_ids: Vec<String> = Vec::new();
-            for cut in &mut p.cuts {
-                let valid = cut.active_take_id.as_ref().is_some_and(|aid| {
-                    p.takes.iter().any(|t| t.id == *aid && t.status == "done")
-                });
-                if !valid {
-                    if let Some(latest) = p
-                        .takes
-                        .iter()
-                        .rev()
-                        .find(|t| (t.cut_id == cut.id || t.cut_number == cut.number) && t.status == "done")
-                    {
-                        cut.active_take_id = Some(latest.id.clone());
-                        repaired_cut_ids.push(cut.id.clone());
-                    }
-                }
-            }
-            if !repaired_cut_ids.is_empty() {
-                let now_rep = now_unix_secs();
-                for cid in &repaired_cut_ids {
-                    p.touch_cut_by_id(cid, now_rep);
-                }
-                let _ = st.save_project(&p);
-            }
+            // Strictly read-only: GET must never mutate active_take_id or save_project (A01).
             send_json(stream, 200, &p.to_json());
         }
         Err(e) => send_error(stream, 404, &e),
@@ -952,6 +949,14 @@ fn handle_get_review_summary(stream: &mut TcpStream, pid: &str, req: &HttpReques
 }
 
 fn handle_delete_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
+    if state.jobs.has_active_jobs_for_project(pid) {
+        send_error(
+            stream,
+            409,
+            "実行中またはキュー待機中のジョブがあるプロジェクトは削除できません。先にジョブをキャンセルしてください。",
+        );
+        return;
+    }
     let st = state.store.lock().unwrap();
     match st.delete_project(pid) {
         Ok(()) => {
@@ -1103,8 +1108,32 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
         cut.review_notes = append_revision_line(&cut.review_notes, rn_add, now);
     }
     if let Some(aid_v) = body.get("active_take_id") {
-        cut.active_take_id = aid_v.as_str().map(String::from);
+        let next_aid = aid_v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref aid) = next_aid {
+            let cut_id_check = proj.cuts[cidx].id.clone();
+            let valid_take = proj
+                .takes
+                .iter()
+                .any(|t| t.id == *aid && t.cut_id == cut_id_check && t.status == "done");
+            if !valid_take {
+                send_error(
+                    stream,
+                    400,
+                    &format!(
+                        "active_take_id '{}' はこのカットに属する完了済みテイクではありません",
+                        aid
+                    ),
+                );
+                return;
+            }
+        }
+        proj.cuts[cidx].active_take_id = next_aid;
     }
+    let cut = &mut proj.cuts[cidx];
     if let Some(ls_v) = body.get("link_source") {
         cut.link_source = CutLinkSource::from_json(ls_v);
     }
@@ -1464,16 +1493,280 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
     send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
+pub(crate) struct UploadedTakeResult {
+    pub take: TakeRecord,
+    pub cut: CutRecord,
+    pub project_revision: u64,
+    pub adopted: bool,
+}
+
+pub(crate) fn create_uploaded_take_for_cut(
+    state: &AppState,
+    pid: &str,
+    cut_id_opt: Option<&str>,
+    cut_number_opt: Option<i32>,
+    src_video_path: &Path,
+    orig_filename: &str,
+    adopt: bool,
+    note_opt: Option<&str>,
+    expected_revision: Option<u64>,
+) -> Result<UploadedTakeResult, (u16, String)> {
+    // 1. Validate project, resolve cut strictly, check expected_revision, and obtain outputs_dir
+    let (resolved_cut_id, cut_number, cut_name, out_dir, take_id) = {
+        let st = state.store.lock().unwrap();
+        let proj = st.load_project(pid).map_err(|e| (404u16, e))?;
+        let cut = match (cut_id_opt.filter(|s| !s.trim().is_empty()), cut_number_opt) {
+            (Some(cid), Some(cnum)) => {
+                let by_id = proj.cuts.iter().find(|c| c.id == cid);
+                let by_num = proj.cuts.iter().find(|c| c.number == cnum);
+                match (by_id, by_num) {
+                    (Some(a), Some(b)) if a.id != b.id => {
+                        return Err((
+                            400,
+                            format!(
+                                "Ambiguous cut selector: cut_id='{}' (cut #{}) conflicts with cut_number={}",
+                                cid, a.number, cnum
+                            ),
+                        ));
+                    }
+                    (Some(a), _) => a.clone(),
+                    (None, _) => return Err((404, format!("Cut not found: {}", cid))),
+                }
+            }
+            (Some(cid), None) => proj
+                .cuts
+                .iter()
+                .find(|c| c.id == cid)
+                .cloned()
+                .ok_or_else(|| (404, format!("Cut not found: {}", cid)))?,
+            (None, Some(cnum)) => proj
+                .cuts
+                .iter()
+                .find(|c| c.number == cnum)
+                .cloned()
+                .ok_or_else(|| (404, format!("Cut #{} not found", cnum)))?,
+            (None, None) => {
+                let target_id = proj.last_selected_cut_id.as_deref();
+                target_id
+                    .and_then(|cid| proj.cuts.iter().find(|c| c.id == cid))
+                    .or_else(|| proj.cuts.first())
+                    .cloned()
+                    .ok_or_else(|| (400, "No cut available in project".to_string()))?
+            }
+        };
+        if let Some(exp) = expected_revision {
+            if cut.revision != exp {
+                return Err((
+                    409,
+                    format!(
+                        "conflict: cut revision changed (expected {}, current {})",
+                        exp, cut.revision
+                    ),
+                ));
+            }
+        }
+        let odir = st.outputs_dir(pid).map_err(|e| (500u16, e))?;
+        (cut.id, cut.number, cut.name, odir, make_unique_id("take"))
+    };
+
+    // 2. Ingest video outside store lock (ffprobe + preview remux/transcode + thumbnail)
+    let ext = Path::new(orig_filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4");
+    let ingested = media::ingest_uploaded_take_video(
+        &state.cfg,
+        src_video_path,
+        &out_dir,
+        &take_id,
+        ext,
+    )
+    .map_err(|e| (400u16, e))?;
+
+    let fps_usize = ingested.probe.fps.round().clamp(1.0, 120.0) as usize;
+    let frames_usize = if ingested.probe.nb_frames > 0 {
+        ingested.probe.nb_frames as usize
+    } else {
+        (ingested.probe.duration_sec * ingested.probe.fps).round().max(1.0) as usize
+    };
+    let label_note = note_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(orig_filename);
+
+    // 3. Persist TakeRecord & optionally adopt on cut under store lock
+    let st = state.store.lock().unwrap();
+    let mut proj = st.load_project(pid).map_err(|e| (404u16, e))?;
+    let Some(cidx) = proj.cuts.iter().position(|c| c.id == resolved_cut_id) else {
+        return Err((404, "Target cut was deleted during upload".to_string()));
+    };
+    if let Some(exp) = expected_revision {
+        if proj.cuts[cidx].revision != exp {
+            return Err((
+                409,
+                format!(
+                    "conflict: cut revision changed (expected {}, current {})",
+                    exp, proj.cuts[cidx].revision
+                ),
+            ));
+        }
+    }
+
+    let now = now_unix_secs();
+    let mut mp = JsonValue::obj();
+    mp.insert("source".into(), JsonValue::Str("uploaded".to_string()));
+    mp.insert("orig_filename".into(), JsonValue::Str(orig_filename.to_string()));
+    let take = TakeRecord {
+        id: take_id.clone(),
+        job_id: None,
+        cut_id: resolved_cut_id.clone(),
+        cut_number,
+        cut_name: cut_name.clone(),
+        created_at: now,
+        elapsed_sec: 0.0,
+        status: "done".to_string(),
+        error: None,
+        gpu_pci_bus: String::new(),
+        gpu_name: "外部アップロード".to_string(),
+        width: ingested.probe.width,
+        height: ingested.probe.height,
+        frames: frames_usize,
+        aligned_frames: frames_usize,
+        fps: fps_usize,
+        duration_mode: "seconds".to_string(),
+        duration_sec: (ingested.probe.duration_sec * 100.0).round() / 100.0,
+        seed: 0,
+        cfg: 1.0,
+        system_prompt_id: "none".to_string(),
+        system_prompt: String::new(),
+        prompt: label_note.to_string(),
+        enhanced_prompt: None,
+        negative_prompt: String::new(),
+        enhanced_negative_prompt: None,
+        auto_enhance: Some(false),
+        enhance_style: None,
+        param_mode: "uploaded".to_string(),
+        priority: "uploaded".to_string(),
+        manual_params: JsonValue::from_obj(mp),
+        audio_mode: if ingested.probe.has_audio { "lock".to_string() } else { "auto".to_string() },
+        resolved_model: "uploaded".to_string(),
+        resolved_lora: orig_filename.to_string(),
+        resolved_args: Vec::new(),
+        assets: TakeAssets::default(),
+        link_source: None,
+        last_key_link_source: None,
+        video_preview: Some(ingested.preview_name),
+        video_master: Some(ingested.master_name),
+        audio_wav: None,
+        thumb: ingested.thumb_name,
+    };
+
+    proj.takes.push(take.clone());
+    if adopt {
+        // Only update the cut's selected take; do not implicitly alter cut-level sequence adoption (A01).
+        proj.cuts[cidx].active_take_id = Some(take_id.clone());
+    }
+    proj.touch_cut(cidx, now);
+    proj.last_selected_cut_id = Some(resolved_cut_id);
+    let cut_out = proj.cuts[cidx].clone();
+    let proj_rev = proj.revision;
+    st.save_project(&proj).map_err(|e| (500u16, e))?;
+
+    Ok(UploadedTakeResult {
+        take,
+        cut: cut_out,
+        project_revision: proj_rev,
+        adopted: adopt,
+    })
+}
+
+fn handle_upload_take_video(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let orig_name = req
+        .headers
+        .get("x-filename")
+        .map(|s| http::percent_decode(s))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "corrected_video.mp4".to_string());
+    let cut_id = req.query.get("cut_id").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+    let cut_number = req
+        .query
+        .get("cut_number")
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    let adopt = parse_query_bool(req, "adopt", true);
+    let note = req
+        .query
+        .get("note")
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let expected_rev = req
+        .headers
+        .get("x-expected-revision")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let mut fallback_tmp: Option<PathBuf> = None;
+    let src_path = if let Some(ref bf) = req.body_file {
+        bf.clone()
+    } else if !req.body.is_empty() {
+        let tp = std::env::temp_dir().join(format!("{}.upload", make_unique_id("upvid")));
+        if let Err(e) = fs::write(&tp, &req.body) {
+            send_error(stream, 500, &format!("write temp upload: {}", e));
+            return;
+        }
+        fallback_tmp = Some(tp.clone());
+        tp
+    } else {
+        send_error(stream, 400, "動画ファイルが送信されていません");
+        return;
+    };
+
+    let res = create_uploaded_take_for_cut(
+        state,
+        pid,
+        cut_id,
+        cut_number,
+        &src_path,
+        &orig_name,
+        adopt,
+        note,
+        expected_rev,
+    );
+    if let Some(tp) = fallback_tmp {
+        let _ = fs::remove_file(tp);
+    }
+    match res {
+        Ok(up) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("take".into(), up.take.to_json());
+            m.insert("cut".into(), up.cut.to_json());
+            m.insert("adopted".into(), JsonValue::Bool(up.adopted));
+            m.insert("project_revision".into(), JsonValue::Number(up.project_revision as f64));
+            send_json(stream, 201, &JsonValue::from_obj(m));
+        }
+        Err((code, msg)) => send_error(stream, code, &msg),
+    }
+}
+
 pub(crate) fn submit_generation_job(
     state: &AppState,
     pid: &str,
     body: &JsonValue,
 ) -> Result<(String, String, String, bool, usize, String, Option<String>), (u16, String)> {
-    let gpu_req = body.get_str("gpu_pci_bus").unwrap_or("");
-    let will_queue = state.jobs.has_active_jobs_on_gpu(gpu_req);
+    let raw_gpu_req = body.get_str("gpu_pci_bus").unwrap_or("");
+    let norm_gpu_req = engine::normalize_gpu_key(raw_gpu_req);
+    let resolved_gpu_bus = if norm_gpu_req == "auto" {
+        let local_gpus = engine::detect_local_gpus(&state.cfg);
+        state
+            .jobs
+            .resolve_best_local_gpu(&local_gpus)
+            .unwrap_or_default()
+    } else {
+        norm_gpu_req
+    };
+    let will_queue = state.jobs.has_active_jobs_on_gpu(&resolved_gpu_bus);
 
     let inv = ModelInventory::scan(&state.cfg);
-    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec) = {
+    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, project_name, initial_active_take_id) = {
         let st = state.store.lock().unwrap();
         let mut proj = st.load_project(pid).map_err(|e| (404, e))?;
 
@@ -1516,6 +1809,9 @@ pub(crate) fn submit_generation_job(
         };
 
         let mut take = build_take_from_body(body, &cut);
+        if !resolved_gpu_bus.is_empty() {
+            take.gpu_pci_bus = resolved_gpu_bus.clone();
+        }
 
         let auto_enhance = body.get_bool("auto_enhance").unwrap_or(false);
         let enhance_style = body.get_str("enhance_style").unwrap_or("h3_enhance").to_string();
@@ -1586,6 +1882,9 @@ pub(crate) fn submit_generation_job(
                     .map(JsonValue::Str)
                     .unwrap_or(JsonValue::Null),
             );
+            if let Some(esk) = body.get_str("enhanced_source_key").filter(|s| !s.is_empty()) {
+                sm.insert("enhanced_source_key".into(), JsonValue::Str(esk.to_string()));
+            }
             sm.insert("param_mode".into(), JsonValue::Str(take.param_mode.clone()));
             sm.insert("priority".into(), JsonValue::Str(take.priority.clone()));
             sm.insert("audio_mode".into(), JsonValue::Str(take.audio_mode.clone()));
@@ -1715,7 +2014,8 @@ pub(crate) fn submit_generation_job(
             prompt_file,
             take_snapshot: take.clone(),
         });
-        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec)
+        let init_active = cut.active_take_id.clone();
+        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, proj.name.clone(), init_active)
     };
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
@@ -1741,6 +2041,7 @@ pub(crate) fn submit_generation_job(
         take.width, take.height, take.aligned_frames, take.fps, take.seed, take.cfg, gpu_label
     );
     let meta = JobMeta {
+        project_name,
         cut_id: take.cut_id.clone(),
         cut_number: take.cut_number,
         cut_name: take.cut_name.clone(),
@@ -1749,6 +2050,7 @@ pub(crate) fn submit_generation_job(
         specs,
         gpu_pci_bus: take.gpu_pci_bus.clone(),
         model_label: plan.model.clone(),
+        initial_active_take_id,
     };
     match state.jobs.enqueue_generation(
         Arc::clone(&state.cfg),
@@ -1958,15 +2260,24 @@ fn handle_extract_frame(stream: &mut TcpStream, pid: &str, req: &HttpRequest, st
 }
 
 fn handle_get_sequence_edit(stream: &mut TcpStream, pid: &str, state: &AppState) {
-    let st = state.store.lock().unwrap();
-    let proj = match st.load_project(pid) {
-        Ok(p) => p,
+    let proj = {
+        let st = state.store.lock().unwrap();
+        match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        }
+    };
+    let store_ro = match ProjectStore::new(&state.cfg.data_dir) {
+        Ok(s) => s,
         Err(e) => {
-            send_error(stream, 404, &e);
+            send_error(stream, 500, &e);
             return;
         }
     };
-    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+    match media::build_sequence_edit_overview(&state.cfg, &store_ro, &proj) {
         Ok(v) => send_json(stream, 200, &v),
         Err(e) => send_error(stream, 500, &e),
     }
@@ -2088,7 +2399,15 @@ fn handle_put_sequence_edit(stream: &mut TcpStream, pid: &str, req: &HttpRequest
         send_error(stream, 500, &e);
         return;
     }
-    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+    drop(st);
+    let store_ro = match ProjectStore::new(&state.cfg.data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    match media::build_sequence_edit_overview(&state.cfg, &store_ro, &proj) {
         Ok(v) => send_json(stream, 200, &v),
         Err(e) => send_error(stream, 500, &e),
     }
@@ -2108,6 +2427,9 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
     let mut opts = media::RenderSequenceOptions::default();
     if let Some(inc) = body.get_bool("include_inserts") {
         opts.include_inserts = inc;
+    }
+    if let Some(au) = body.get_bool("allow_unshot") {
+        opts.allow_unshot = au;
     }
     if let Some(w) = body.get_u64("width") {
         if w >= 64 {
@@ -2134,21 +2456,25 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
         }
     }
 
-    let st = state.store.lock().unwrap();
-    let mut proj = match st.load_project(pid) {
-        Ok(p) => p,
-        Err(e) => {
-            send_error(stream, 404, &e);
-            return;
-        }
-    };
-    match media::render_cut_sequence(&state.cfg, &st, &mut proj, start_cut, end_cut, name, &opts) {
+    // A14: Run FFmpeg/ffprobe without holding state.store mutex so concurrent GPU jobs are never blocked
+    match media::render_cut_sequence_unlocked(
+        &state.cfg,
+        &state.store,
+        pid,
+        start_cut,
+        end_cut,
+        name,
+        &opts,
+    ) {
         Ok(rec) => {
             let mut m = JsonValue::obj();
             m.insert("render".into(), rec.to_json());
             send_json(stream, 201, &JsonValue::from_obj(m));
         }
-        Err(e) => send_error(stream, 400, &e),
+        Err(e) => {
+            let code = if e.contains("project not found") { 404 } else { 400 };
+            send_error(stream, code, &e);
+        }
     }
 }
 
@@ -2172,17 +2498,28 @@ fn handle_delete_render(stream: &mut TcpStream, pid: &str, rid: &str, state: &Ap
             return;
         }
     };
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
     proj.renders.retain(|r| {
         if r.id == rid {
-            let _ = fs::remove_file(rdir.join(&r.file_name));
+            files_to_remove.push(rdir.join(&r.file_name));
             false
         } else {
             true
         }
     });
+    if !files_to_remove.is_empty() {
+        proj.touch_project(now_unix_secs());
+    }
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;
+    }
+    for p in files_to_remove {
+        if p.is_file() {
+            if let Err(e) = fs::remove_file(&p) {
+                eprintln!("[WARN] Failed to delete render file {}: {}", p.display(), e);
+            }
+        }
     }
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
@@ -2497,12 +2834,17 @@ pub(crate) fn plan_project_backup_files(
     include_history: bool,
     include_renders: bool,
 ) -> Result<(Vec<u8>, Vec<(String, PathBuf, u64)>, BackupPlanSummary), String> {
-    let (filtered, _, _) = build_filtered_project_for_backup(proj, include_history, include_renders);
-    let proj_json_bytes = filtered.to_json().to_pretty_string().into_bytes();
+    let (mut filtered, _, _) = build_filtered_project_for_backup(proj, include_history, include_renders);
 
     let adir = st.assets_dir(&proj.id)?;
     let odir = st.outputs_dir(&proj.id)?;
     let rdir = st.renders_dir(&proj.id)?;
+
+    // Drop render metadata whose MP4 file is missing on disk so restored JSON stays consistent (A07).
+    if include_renders {
+        filtered.renders.retain(|r| rdir.join(&r.file_name).is_file());
+    }
+    let proj_json_bytes = filtered.to_json().to_pretty_string().into_bytes();
 
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2623,34 +2965,37 @@ fn dir_files_stats(dir: &Path, skip_cancel: bool) -> (usize, u64) {
 }
 
 fn handle_backup_info(stream: &mut TcpStream, pid: &str, state: &AppState) {
-    let st = state.store.lock().unwrap();
-    let proj = match st.load_project(pid) {
-        Ok(p) => p,
-        Err(e) => {
-            send_error(stream, 404, &e);
-            return;
-        }
-    };
-    let adir = match st.assets_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
-    let odir = match st.outputs_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
-    let rdir = match st.renders_dir(&proj.id) {
-        Ok(d) => d,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
+    let (proj, adir, odir, rdir) = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        };
+        let adir = match st.assets_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        let odir = match st.outputs_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        let rdir = match st.renders_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        };
+        (proj, adir, odir, rdir)
     };
 
     let cut_asset_ids = collect_cut_referenced_asset_ids(&proj);
@@ -3282,6 +3627,7 @@ fn handle_remote_submit_job(stream: &mut TcpStream, req: &HttpRequest, state: &A
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
     let meta = JobMeta {
+        project_name: "Remote".to_string(),
         cut_id: "remote".to_string(),
         cut_number: 0,
         cut_name: "Remote Request".to_string(),
@@ -3293,6 +3639,7 @@ fn handle_remote_submit_job(stream: &mut TcpStream, req: &HttpRequest, state: &A
         ),
         gpu_pci_bus: take.gpu_pci_bus.clone(),
         model_label: plan.model.clone(),
+        initial_active_take_id: None,
     };
 
     match state.jobs.enqueue_generation(

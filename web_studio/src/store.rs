@@ -1764,13 +1764,6 @@ impl ProjectStore {
                 true
             }
         });
-        for t in &removed {
-            for f in [&t.video_preview, &t.video_master, &t.audio_wav, &t.thumb] {
-                if let Some(name) = f {
-                    let _ = fs::remove_file(odir.join(name));
-                }
-            }
-        }
         // Repair cut active_take_id if somehow deleted and bump cut revisions for affected cuts
         let mut affected_cut_ids: HashSet<String> = HashSet::new();
         for t in &removed {
@@ -1829,14 +1822,35 @@ impl ProjectStore {
             }
         }
         let adir = self.assets_dir(&proj.id)?;
+        let mut asset_files_to_remove: Vec<PathBuf> = Vec::new();
         for cand in deleted_asset_candidates {
             if !still_referenced.contains(&cand) {
                 if let Some(meta) = proj.assets.remove(&cand) {
-                    let _ = fs::remove_file(adir.join(meta.file_name()));
+                    asset_files_to_remove.push(adir.join(meta.file_name()));
                 }
             }
         }
+        // A07: Commit updated project.json FIRST before deleting media files on disk!
         self.save_project(proj)?;
+        for t in &removed {
+            for f in [&t.video_preview, &t.video_master, &t.audio_wav, &t.thumb] {
+                if let Some(name) = f {
+                    let p = odir.join(name);
+                    if p.is_file() {
+                        if let Err(e) = fs::remove_file(&p) {
+                            eprintln!("[WARN] Failed to delete take output {}: {}", p.display(), e);
+                        }
+                    }
+                }
+            }
+        }
+        for p in asset_files_to_remove {
+            if p.is_file() {
+                if let Err(e) = fs::remove_file(&p) {
+                    eprintln!("[WARN] Failed to delete GC asset {}: {}", p.display(), e);
+                }
+            }
+        }
         Ok((before - proj.takes.len(), skipped_protected))
     }
 }

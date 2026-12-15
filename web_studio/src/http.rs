@@ -106,15 +106,15 @@ pub fn read_request_with_spool_dir(
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
-    // Stream large project restore and remote asset uploads directly to a temporary file (O(1) RAM)
+    // Stream large project restore, uploaded take video, and remote asset uploads directly to a temporary file (O(1) RAM)
     let spool_to_file = spool_dir.is_some()
-        && ((method == "POST" && path.starts_with("/api/projects/") && path.ends_with("/restore"))
+        && ((method == "POST" && path.starts_with("/api/projects/") && (path.ends_with("/restore") || path.ends_with("/takes/upload")))
             || (method == "PUT" && path.starts_with("/api/remote/assets/")));
 
     if spool_to_file {
         let dir = spool_dir.unwrap().join("_tmp_uploads");
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir _tmp_uploads: {}", e))?;
-        let tmp_path = dir.join(format!("{}.zip", crate::store::make_unique_id("restore")));
+        let tmp_path = dir.join(format!("{}.upload", crate::store::make_unique_id("upload")));
         let max_bytes: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB cap
         let res: Result<(), String> = (|| {
             let mut out = File::create(&tmp_path).map_err(|e| format!("create temp zip: {}", e))?;

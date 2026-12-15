@@ -2,6 +2,7 @@ const state = {
   system: null,
   projects: [],
   project: null,
+  projectLoadSeq: 0,
   selectedCutId: null,
   selectedTakeId: null,
   durationMode: "frames",
@@ -25,8 +26,14 @@ const state = {
   linkSource: null,
   lastKeyLinkSource: null,
   guideVideoTakeId: "",
+  cwWindows: [],
+  genTab: "standard",
+  centerCorrectedTakeId: null,
   activeJobId: null,
   jobTimer: null,
+  queuePollInFlight: false,
+  queueFetchedAtMs: 0,
+  queueElapsedTimer: null,
   planTimer: null,
   cutSaveTimer: null,
   isApplyingCutForm: false,
@@ -65,7 +72,10 @@ async function api(path, opts = {}) {
     data = { error: txt };
   }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -105,33 +115,583 @@ function formatCwPromptsText(arr) {
   return arr.map((s) => String(s || "").trim()).filter(Boolean).join("\n---\n");
 }
 
+function normalizeCwWindowsList(raw, fallbackPrompts = null) {
+  const out = [];
+  if (Array.isArray(raw) && raw.length) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      out.push({
+        prompt: typeof item.prompt === "string" ? item.prompt : "",
+        ref_images: Array.isArray(item.ref_images) ? item.ref_images.filter((s) => typeof s === "string" && s.trim()) : [],
+        ref_videos: Array.isArray(item.ref_videos) ? item.ref_videos.filter((s) => typeof s === "string" && s.trim()) : [],
+      });
+    }
+  } else if (Array.isArray(fallbackPrompts) && fallbackPrompts.length) {
+    for (const p of fallbackPrompts) {
+      out.push({ prompt: typeof p === "string" ? p : "", ref_images: [], ref_videos: [] });
+    }
+  }
+  return out;
+}
+
+function cleanCwWindowsForPayload() {
+  const arr = (state.cwWindows || []).map((w) => ({
+    prompt: (w && typeof w.prompt === "string" ? w.prompt : "").trim(),
+    ref_images: Array.isArray(w && w.ref_images) ? w.ref_images.filter(Boolean) : [],
+    ref_videos: Array.isArray(w && w.ref_videos) ? w.ref_videos.filter(Boolean) : [],
+  }));
+  const hasAny = arr.some((w) => w.prompt || w.ref_images.length || w.ref_videos.length);
+  return hasAny ? arr : [];
+}
+
+function computeCwWindowSpecs() {
+  const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
+  const aligned = currentAlignedFrames();
+  const cwLen = Math.max(22, Math.min(362, parseInt($("mCwLength") && $("mCwLength").value, 10) || 209));
+  const cwOv = Math.max(5, Math.min(cwLen - 17, parseInt($("mCwOverlap") && $("mCwOverlap").value, 10) || 39));
+  const stride = Math.max(17, cwLen - cwOv);
+  if (aligned <= cwLen) {
+    return [{ idx: 0, f_start: 0, f_end: aligned, t0: 0, t1: aligned / fps }];
+  }
+  const wins = [];
+  let s = 0;
+  let idx = 0;
+  while (s + cwLen < aligned) {
+    wins.push({ idx, f_start: s, f_end: s + cwLen, t0: s / fps, t1: (s + cwLen) / fps });
+    s += stride;
+    idx++;
+  }
+  const lastStart = Math.max(0, aligned - cwLen);
+  wins.push({ idx, f_start: lastStart, f_end: aligned, t0: lastStart / fps, t1: aligned / fps });
+  return wins;
+}
+
+function isUploadedTake(t) {
+  return !!(t && (t.resolved_model === "uploaded" || t.param_mode === "uploaded"));
+}
+
+function getSelectedCutRecord() {
+  if (!state.project || !state.selectedCutId) return null;
+  return (state.project.cuts || []).find((c) => c.id === state.selectedCutId) || null;
+}
+
+function setGenTab(tab) {
+  state.genTab = tab === "cw" ? "cw" : "standard";
+  document.querySelectorAll(".gen-mode-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.genTab === state.genTab);
+  });
+  if ($("genTabStandard")) $("genTabStandard").classList.toggle("hidden", state.genTab !== "standard");
+  if ($("genTabCw")) $("genTabCw").classList.toggle("hidden", state.genTab !== "cw");
+  if (state.genTab === "cw") {
+    renderCwWindowsEditor();
+  }
+}
+
+function clearCenterCorrectedPreview() {
+  state.centerCorrectedTakeId = null;
+  if ($("centerCorrectedPreviewBox")) $("centerCorrectedPreviewBox").classList.add("hidden");
+  const video = $("centerCorrectedVideo");
+  if (video) {
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.removeAttribute("data-src-url");
+      video.load();
+    } catch {}
+    video.classList.remove("visible");
+  }
+  if ($("centerCorrectedPlaceholder")) $("centerCorrectedPlaceholder").classList.remove("hidden");
+  if ($("btnCenterCorrectedPopup")) $("btnCenterCorrectedPopup").classList.add("hidden");
+  if ($("centerCorrectedMeta")) {
+    $("centerCorrectedMeta").textContent = t("center_corrected_empty_meta");
+    $("centerCorrectedMeta").className = "badge badge-muted";
+  }
+  if ($("centerCorrectedDlBar")) {
+    $("centerCorrectedDlBar").classList.add("hidden");
+    $("centerCorrectedDlBar").innerHTML = "";
+  }
+}
+
+function playCenterCorrectedTake(take) {
+  if (!state.project || !take) {
+    clearCenterCorrectedPreview();
+    return;
+  }
+  const srcName = take.video_preview || take.video_master;
+  if (!srcName) {
+    clearCenterCorrectedPreview();
+    return;
+  }
+  state.centerCorrectedTakeId = take.id;
+  if ($("centerCorrectedPreviewBox")) $("centerCorrectedPreviewBox").classList.remove("hidden");
+  const url = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(srcName)}`;
+  const video = $("centerCorrectedVideo");
+  if (video) {
+    if (video.getAttribute("data-src-url") !== url) {
+      video.src = url;
+      video.setAttribute("data-src-url", url);
+    }
+    video.classList.add("visible");
+  }
+  if ($("centerCorrectedPlaceholder")) $("centerCorrectedPlaceholder").classList.add("hidden");
+  if ($("genHeadCorrectedBadge")) {
+    $("genHeadCorrectedBadge").addEventListener("click", () => {
+      if (state.genTab !== "standard") setGenTab("standard");
+      const sec = $("centerCorrectedSection");
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+  if ($("btnCenterCorrectedPopup")) {
+    $("btnCenterCorrectedPopup").classList.remove("hidden");
+    $("btnCenterCorrectedPopup").dataset.takeId = take.id;
+  }
+  const cut = getSelectedCutRecord();
+  const isAdopted = !!(cut && cut.active_take_id === take.id);
+  const label = (take.prompt || "").trim() || `Cut #${take.cut_number}`;
+  if ($("centerCorrectedMeta")) {
+    $("centerCorrectedMeta").textContent = `${isAdopted ? "★ 採用中 · " : ""}${label} (${take.width}×${take.height} · ${take.aligned_frames}f@${take.fps}fps)`;
+    $("centerCorrectedMeta").className = isAdopted ? "badge badge-ok" : "badge badge-accent";
+  }
+  const dlBar = $("centerCorrectedDlBar");
+  if (dlBar) {
+    dlBar.innerHTML = "";
+    dlBar.classList.remove("hidden");
+    if (take.video_preview) {
+      const u = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(take.video_preview)}?download=1&name=${encodeURIComponent(`cut${take.cut_number}_corrected_preview.mp4`)}`;
+      dlBar.innerHTML += `<a class="btn btn-xs btn-accent" href="${u}">⬇ プレビュー (MP4)</a>`;
+    }
+    if (take.video_master) {
+      const u = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(take.video_master)}?download=1&name=${encodeURIComponent(`cut${take.cut_number}_corrected_master.mp4`)}`;
+      dlBar.innerHTML += `<a class="btn btn-xs" href="${u}">⬇ 原本動画</a>`;
+    }
+  }
+  document.querySelectorAll(".corrected-item").forEach((el) => {
+    el.classList.toggle("is-selected", el.dataset.takeId === take.id);
+  });
+}
+
+async function setCutActiveTake(cutId, takeId, toastMsg) {
+  if (!state.project || !cutId) return;
+  try {
+    await api(`/api/projects/${state.project.id}/cuts/${cutId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active_take_id: takeId }),
+    });
+    await loadProject(state.project.id, { preserveForm: true });
+    const cut = getSelectedCutRecord();
+    const selTake = cut ? resolveCutSelectedTake(cut) : null;
+    if (selTake) playTake(selTake);
+    if (toastMsg) showToast(toastMsg, 3500);
+  } catch (e) {
+    showToast(`採用動画の更新失敗: ${e.message}`, 4500);
+  }
+}
+
+function renderCenterCorrectedPanel() {
+  const cut = getSelectedCutRecord();
+  const takes = (state.project && state.project.takes) || [];
+  const cutTakes = cut
+    ? takes.filter((x) => x.cut_id === cut.id && x.status === "done" && (x.video_preview || x.video_master)).reverse()
+    : [];
+  const upTakes = cutTakes.filter((x) => isUploadedTake(x));
+  const genTakes = cutTakes.filter((x) => !isUploadedTake(x));
+  const activeTake = cut ? resolveCutSelectedTake(cut) : null;
+  const isUploadedAdopted = isUploadedTake(activeTake);
+
+  // Update center "生成設定" header badge when a corrected video is adopted for the selected cut
+  const headBadge = $("genHeadCorrectedBadge");
+  if (headBadge) {
+    headBadge.classList.toggle("hidden", !isUploadedAdopted);
+  }
+
+  // Update header & adopt selector inside Center Corrected section
+  const cutLbl = $("centerCorrectedCutLabel");
+  if (cutLbl) {
+    cutLbl.textContent = cut ? `#${cut.number} ${cut.name || "Cut " + cut.number}` : "カット未選択";
+  }
+  const stBadge = $("centerCorrectedStatusBadge");
+  if (stBadge) {
+    if (!cut) {
+      stBadge.textContent = "カット未選択";
+      stBadge.className = "badge badge-muted";
+    } else if (isUploadedAdopted) {
+      stBadge.textContent = `補正動画 採用中 (${upTakes.length}本)`;
+      stBadge.className = "badge badge-ok";
+    } else if (upTakes.length > 0) {
+      stBadge.textContent = `補正動画 ${upTakes.length}本（未採用）`;
+      stBadge.className = "badge badge-accent";
+    } else {
+      stBadge.textContent = "補正動画なし";
+      stBadge.className = "badge badge-muted";
+    }
+  }
+
+  const adoptSel = $("centerAdoptTakeSelect");
+  if (adoptSel) {
+    adoptSel.innerHTML = "";
+    if (!cutTakes.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "完了済み動画なし";
+      adoptSel.appendChild(opt);
+      adoptSel.disabled = true;
+    } else {
+      adoptSel.disabled = false;
+      for (const tk of cutTakes) {
+        const opt = document.createElement("option");
+        opt.value = tk.id;
+        const kind = isUploadedTake(tk) ? "[補正動画]" : "[生成動画]";
+        const desc = isUploadedTake(tk)
+          ? (tk.prompt || "").trim() || fmtDate(tk.created_at)
+          : `${fmtDate(tk.created_at)} · ${tk.resolved_model} · seed:${tk.seed}`;
+        opt.textContent = `${kind} ${desc}`;
+        adoptSel.appendChild(opt);
+      }
+      if (activeTake && [...adoptSel.options].some((o) => o.value === activeTake.id)) {
+        adoptSel.value = activeTake.id;
+      }
+    }
+  }
+
+  const listEl = $("centerCorrectedList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+
+  if (!cut) {
+    listEl.innerHTML = `<div class="hint">左ペインでカットを選択してください。</div>`;
+    clearCenterCorrectedPreview();
+    return;
+  }
+
+  if (!upTakes.length) {
+    listEl.innerHTML = "";
+    clearCenterCorrectedPreview();
+    return;
+  }
+
+  for (const tk of upTakes) {
+    const isAct = !!(activeTake && activeTake.id === tk.id);
+    const thumbUrl = tk.thumb
+      ? `/api/projects/${state.project.id}/outputs/${encodeURIComponent(tk.thumb)}`
+      : "";
+    const title = (tk.prompt || "").trim() || `補正動画 (${fmtDate(tk.created_at)})`;
+    const item = document.createElement("div");
+    item.className = "corrected-item" + (isAct ? " is-adopted" : "") + (state.centerCorrectedTakeId === tk.id ? " is-selected" : "");
+    item.dataset.takeId = tk.id;
+    item.innerHTML = `
+      ${thumbUrl ? `<img class="corrected-item-thumb" src="${thumbUrl}" alt="thumb" />` : `<div class="corrected-item-thumb"></div>`}
+      <div class="corrected-item-body">
+        <div class="corrected-item-top">
+          <label class="cut-adopt-toggle" title="${escapeHtml(t("upload_take_auto_adopt_tip"))}">
+            <input type="checkbox" data-cact="adopt" ${isAct ? "checked" : ""} />
+            <span>${escapeHtml(t("cut_adopt_label"))}</span>
+          </label>
+          <span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span>
+          <span class="corrected-item-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        </div>
+        <div class="corrected-item-meta">${fmtDate(tk.created_at)} | ${tk.width}×${tk.height} | ${tk.aligned_frames}f@${tk.fps}fps</div>
+        <div class="corrected-item-actions">
+          <button type="button" class="btn btn-xs" data-cact="preview">▶ プレビュー</button>
+          <button type="button" class="btn btn-xs" data-cact="popup">${escapeHtml(t("btn_popup_play"))}</button>
+          ${isAct ? `<span class="badge badge-ok">🔒 採用中</span>` : `<button type="button" class="btn btn-xs btn-danger" data-cact="del">🗑 削除</button>`}
+        </div>
+      </div>
+    `;
+    item.addEventListener("click", (e) => {
+      if (e.target.closest("button, input, label, a")) return;
+      playCenterCorrectedTake(tk);
+      playTake(tk);
+    });
+    item.querySelector('[data-cact="preview"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      playCenterCorrectedTake(tk);
+      playTake(tk);
+    });
+    item.querySelector('[data-cact="popup"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTakeVideoPopup(tk);
+    });
+    item.querySelector('[data-cact="adopt"]').addEventListener("change", async (e) => {
+      e.stopPropagation();
+      const checked = e.target.checked;
+      if (checked) {
+        await setCutActiveTake(cut.id, tk.id, `Cut #${cut.number} の採用動画を補正動画に変更しました`);
+      } else {
+        const fallback = genTakes[0] || upTakes.find((x) => x.id !== tk.id) || null;
+        if (!fallback) {
+          e.target.checked = true;
+          showToast("このカットには他に切り替え可能な生成動画がありません", 3500);
+          return;
+        }
+        await setCutActiveTake(
+          cut.id,
+          fallback.id,
+          isUploadedTake(fallback)
+            ? `Cut #${cut.number} の採用を別の補正動画へ切り替えました`
+            : `Cut #${cut.number} の採用を生成動画へ戻しました`
+        );
+      }
+    });
+    const delBtn = item.querySelector('[data-cact="del"]');
+    if (delBtn) {
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const ok = await showConfirmDialog({
+          title: "補正動画の削除",
+          message: `補正動画「${title}」を削除しますか？`,
+          detail: "サーバー上の動画ファイルも削除されます。",
+          confirmText: t("dlg_delete_btn"),
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api(`/api/projects/${state.project.id}/takes/delete`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ take_ids: [tk.id] }),
+          });
+          if (state.centerCorrectedTakeId === tk.id) state.centerCorrectedTakeId = null;
+          await loadProject(state.project.id, { preserveForm: true });
+          showToast("補正動画を削除しました", 2500);
+        } catch (err) {
+          showToast(`削除失敗: ${err.message}`, 4500);
+        }
+      });
+    }
+    listEl.appendChild(item);
+  }
+
+  const currentPreview =
+    upTakes.find((x) => x.id === state.centerCorrectedTakeId) ||
+    (isUploadedAdopted ? activeTake : null) ||
+    upTakes[0];
+  playCenterCorrectedTake(currentPreview);
+}
+
+async function uploadFileForCwWindow(winIdx, kind, files) {
+  if (!state.project || !files || !files.length) return;
+  while (state.cwWindows.length <= winIdx) {
+    state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+  }
+  const slotKey = kind === "ref_video" ? "ref_videos" : "ref_images";
+  const maxItems = kind === "ref_video" ? 3 : 9;
+  for (const file of files) {
+    try {
+      const res = await api(`/api/projects/${state.project.id}/assets`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Filename": encodeURIComponent(file.name || "upload.bin"),
+          "X-Kind": kind,
+        },
+        body: file,
+      });
+      if (res && res.asset && res.asset.id) {
+        if (!state.project.assets) state.project.assets = {};
+        state.project.assets[res.asset.id] = res.asset;
+        if (!state.cwWindows[winIdx][slotKey].includes(res.asset.id) && state.cwWindows[winIdx][slotKey].length < maxItems) {
+          state.cwWindows[winIdx][slotKey].push(res.asset.id);
+        }
+      }
+    } catch (e) {
+      showToast(`アップロード失敗: ${e.message}`, 4500);
+    }
+  }
+  renderCwWindowsEditor();
+  schedulePlanPreview();
+  scheduleSaveCutSettings();
+}
+
+function renderCwWindowsEditor() {
+  const wrap = $("cwWindowsEditor");
+  if (!wrap) return;
+  const specs = computeCwWindowSpecs();
+  const mode = $("mCwMode") ? $("mCwMode").value : "off";
+  if (mode === "off") {
+    wrap.innerHTML = `<div class="hint">Context Windows を「自動」または「ON」にするか、上の長尺プリセットを選ぶとウィンドウ別設定が表示されます。</div>`;
+    return;
+  }
+  while (state.cwWindows.length < specs.length) {
+    state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+  }
+  const assetMap = (state.project && state.project.assets) || {};
+  const allImages = Object.values(assetMap).filter((a) => a && (a.kind === "ref_image" || a.kind === "keyframe" || /^(png|jpe?g|webp|bmp)$/i.test(a.ext || "")));
+  const allVideos = Object.values(assetMap).filter((a) => a && (a.kind === "ref_video" || /^(mp4|mov|webm|mkv)$/i.test(a.ext || "")));
+
+  wrap.innerHTML = "";
+  for (const sp of specs) {
+    const wi = sp.idx;
+    const wData = state.cwWindows[wi] || { prompt: "", ref_images: [], ref_videos: [] };
+    const card = document.createElement("div");
+    card.className = "cw-win-card";
+    card.innerHTML = `
+      <div class="cw-win-card-head">
+        <strong>Window ${wi + 1}</strong>
+        <span class="badge">${sp.f_start}..${sp.f_end}f (${sp.t0.toFixed(1)}s - ${sp.t1.toFixed(1)}s)</span>
+      </div>
+      <div class="field" style="margin-bottom:4px">
+        <textarea class="cw-win-prompt" rows="2" placeholder="Window ${wi + 1} 専用プロンプト（空欄時は通常タブのプロンプトを使用）">${escapeHtml(wData.prompt || "")}</textarea>
+      </div>
+      <div class="cw-win-media-row">
+        <div class="cw-win-slot" data-cw-slot="ref_images">
+          <div class="cw-win-slot-head">
+            <span>参照画像 (${(wData.ref_images || []).length}/9)</span>
+            <div class="inline-controls">
+              <select class="select-xs cw-pick-img" style="max-width:110px">
+                <option value="">＋既存画像</option>
+                ${allImages.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.orig_name || a.id.slice(0, 8))}</option>`).join("")}
+              </select>
+              <label class="btn btn-xs">＋追加<input type="file" accept="image/*" multiple class="hidden-file cw-up-img" /></label>
+            </div>
+          </div>
+          <div class="cw-win-chips cw-img-chips"></div>
+        </div>
+        <div class="cw-win-slot" data-cw-slot="ref_videos">
+          <div class="cw-win-slot-head">
+            <span>参照動画 (${(wData.ref_videos || []).length}/3・空=自動スライス)</span>
+            <div class="inline-controls">
+              <select class="select-xs cw-pick-vid" style="max-width:110px">
+                <option value="">＋既存動画</option>
+                ${allVideos.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.orig_name || a.id.slice(0, 8))}</option>`).join("")}
+              </select>
+              <label class="btn btn-xs">＋追加<input type="file" accept="video/*" class="hidden-file cw-up-vid" /></label>
+            </div>
+          </div>
+          <div class="cw-win-chips cw-vid-chips"></div>
+        </div>
+      </div>
+    `;
+
+    // Prompt listener
+    const pTa = card.querySelector(".cw-win-prompt");
+    pTa.addEventListener("input", () => {
+      state.cwWindows[wi].prompt = pTa.value;
+    });
+    pTa.addEventListener("change", () => {
+      state.cwWindows[wi].prompt = pTa.value;
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+    });
+
+    // Render chips helper
+    const renderChips = (container, listKey, isImg) => {
+      container.innerHTML = "";
+      const ids = state.cwWindows[wi][listKey] || [];
+      if (!ids.length) {
+        container.innerHTML = `<span class="hint" style="margin:0;font-size:10.5px">${isImg ? "未設定（通常タブを引き継ぎ）" : "未設定（通常タブ動画を自動スライス）"}</span>`;
+        return;
+      }
+      ids.forEach((aid, idx) => {
+        const meta = assetMap[aid];
+        const name = (meta && meta.orig_name) || aid.slice(0, 8);
+        const chip = document.createElement("span");
+        chip.className = "cw-win-chip";
+        const thumb = isImg && state.project ? `<img src="/api/projects/${state.project.id}/assets/${aid}" alt="" />` : "";
+        chip.innerHTML = `${thumb}<span class="chip-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span><button type="button" class="btn btn-xs" style="padding:0 4px">×</button>`;
+        chip.querySelector("button").addEventListener("click", () => {
+          state.cwWindows[wi][listKey].splice(idx, 1);
+          renderCwWindowsEditor();
+          schedulePlanPreview();
+          scheduleSaveCutSettings();
+        });
+        container.appendChild(chip);
+      });
+    };
+    renderChips(card.querySelector(".cw-img-chips"), "ref_images", true);
+    renderChips(card.querySelector(".cw-vid-chips"), "ref_videos", false);
+
+    // Pick existing image/video
+    card.querySelector(".cw-pick-img").addEventListener("change", (e) => {
+      const aid = e.target.value;
+      e.target.value = "";
+      if (aid && !state.cwWindows[wi].ref_images.includes(aid) && state.cwWindows[wi].ref_images.length < 9) {
+        state.cwWindows[wi].ref_images.push(aid);
+        renderCwWindowsEditor();
+        schedulePlanPreview();
+        scheduleSaveCutSettings();
+      }
+    });
+    card.querySelector(".cw-pick-vid").addEventListener("change", (e) => {
+      const aid = e.target.value;
+      e.target.value = "";
+      if (aid && !state.cwWindows[wi].ref_videos.includes(aid) && state.cwWindows[wi].ref_videos.length < 3) {
+        state.cwWindows[wi].ref_videos.push(aid);
+        renderCwWindowsEditor();
+        schedulePlanPreview();
+        scheduleSaveCutSettings();
+      }
+    });
+
+    // File uploads
+    card.querySelector(".cw-up-img").addEventListener("change", async (e) => {
+      const files = [...e.target.files];
+      e.target.value = "";
+      await uploadFileForCwWindow(wi, "ref_image", files);
+    });
+    card.querySelector(".cw-up-vid").addEventListener("change", async (e) => {
+      const files = [...e.target.files];
+      e.target.value = "";
+      await uploadFileForCwWindow(wi, "ref_video", files);
+    });
+
+    // Drag & Drop per slot
+    card.querySelectorAll(".cw-win-slot").forEach((slotEl) => {
+      const isVid = slotEl.dataset.cwSlot === "ref_videos";
+      slotEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        slotEl.classList.add("drag-over");
+      });
+      slotEl.addEventListener("dragleave", () => slotEl.classList.remove("drag-over"));
+      slotEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        slotEl.classList.remove("drag-over");
+        const files = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
+        if (files.length) {
+          await uploadFileForCwWindow(wi, isVid ? "ref_video" : "ref_image", files);
+        }
+      });
+    });
+
+    wrap.appendChild(card);
+  }
+}
+
 function syncContextWindowsUi() {
   const mode = $("mCwMode") ? $("mCwMode").value : "off";
   const enabled = mode !== "off";
-  if ($("cwOptionsWrap")) {
-    $("cwOptionsWrap").classList.toggle("hidden", !enabled);
-  }
   if ($("framesInput")) {
     $("framesInput").max = enabled ? "1569" : "362";
   }
   if ($("secondsInput")) {
     $("secondsInput").max = enabled ? "66.0" : "15.0";
   }
+  const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
+  const aligned = currentAlignedFrames();
+  const specs = computeCwWindowSpecs();
+  const nWin = specs.length;
   if ($("cwWindowHint")) {
-    const fps = Math.max(8, Math.min(60, Number($("fpsInput") && $("fpsInput").value) || 24));
     if (!enabled) {
       $("cwWindowHint").textContent = `最大 362f (${(362 / fps).toFixed(1)}s)`;
     } else {
-      const aligned = currentAlignedFrames();
-      const cwLen = Math.max(22, Math.min(362, parseInt($("mCwLength") && $("mCwLength").value, 10) || 209));
-      const cwOv = Math.max(5, Math.min(cwLen - 17, parseInt($("mCwOverlap") && $("mCwOverlap").value, 10) || 39));
-      const stride = Math.max(17, cwLen - cwOv);
-      const nWin = aligned <= cwLen ? 1 : Math.ceil((aligned - cwLen) / stride) + 1;
       $("cwWindowHint").textContent =
         nWin > 1
           ? `CW ${nWin}窓 (${aligned}f / ${(aligned / fps).toFixed(1)}s)`
           : `最大 1569f (現在 ${aligned}f・1窓)`;
     }
+  }
+  if ($("genTabCwBadge")) {
+    const b = $("genTabCwBadge");
+    if (!enabled) {
+      b.textContent = "OFF";
+      b.className = "badge badge-muted";
+    } else {
+      b.textContent = nWin > 1 ? `ON · ${nWin}窓` : `${mode.toUpperCase()}`;
+      b.className = "badge badge-accent";
+    }
+  }
+  if (state.genTab === "cw") {
+    renderCwWindowsEditor();
   }
 }
 
@@ -439,12 +999,8 @@ function populateSystemUI() {
 
   if (sys.queue) {
     applyQueueSnapshot(sys.queue, { skipCompletionEvents: true });
-    if (sys.queue.active_count > 0) {
-      ensureQueuePolling();
-    }
-  } else if (sys.running_job_id) {
-    ensureQueuePolling();
   }
+  startQueueBackgroundPolling();
 }
 
 function normalizeGpuKey(bus) {
@@ -673,6 +1229,24 @@ function currentEnhanceSourceKey() {
   ]);
 }
 
+function enhanceSourceKeyFromTake(t) {
+  if (!t) return "";
+  const a = t.assets || {};
+  return JSON.stringify([
+    (t.prompt || "").trim(),
+    (t.negative_prompt || "").trim(),
+    t.enhance_style || "h3_enhance",
+    (t.system_prompt || "").trim(),
+    a.first_key || "",
+    a.last_key || "",
+    a.keys || [],
+    a.ref_images || [],
+    a.ref_videos || [],
+    a.audio || "",
+    t.audio_mode || "auto",
+  ]);
+}
+
 function markEnhancedStale() {
   if (state.enhancedSourceKey && state.enhancedSourceKey !== currentEnhanceSourceKey()) {
     $("enhancedMetaBadge").textContent = "元の入力・参照を変更（生成時に再強化）";
@@ -809,21 +1383,30 @@ async function loadProjects(selectId = null, opts = {}) {
 }
 
 async function loadProject(projectId, opts = {}) {
+  const reqSeq = ++state.projectLoadSeq;
   const isSameProject = state.project && state.project.id === projectId;
-  state.project = await api(`/api/projects/${projectId}`);
+  const fetched = await api(`/api/projects/${projectId}`);
+  // A04: Discard stale responses if another project load started while awaiting
+  if (reqSeq !== state.projectLoadSeq) return;
+  state.project = fetched;
   const cuts = state.project.cuts || [];
 
   renderCuts();
   renderRenders();
   renderHistoryFilter();
   renderHistory();
-  updateRenderRangeDefaults();
+  renderCenterCorrectedPanel();
+  if (!(opts.preserveForm && isSameProject)) {
+    updateRenderRangeDefaults();
+  }
+  renderQueueUI();
 
   if (opts.preserveForm && isSameProject) {
     if (state.selectedCutId && !cuts.some((c) => c.id === state.selectedCutId)) {
       state.selectedCutId = null;
     }
     renderCuts();
+    renderCenterCorrectedPanel();
     renderMaterialSlots();
     updateAdjacentKeyframeButtons();
     schedulePlanPreview();
@@ -899,6 +1482,14 @@ function renderCuts() {
     const reviewBadge = (c.review_notes || "").trim()
       ? `<span class="review-badge" title="指摘事項（取り直し理由）あり">⚠ 指摘</span>`
       : "";
+    const selTake = resolveCutSelectedTake(c);
+    const isUploadedAdopted = !!(
+      selTake &&
+      (selTake.resolved_model === "uploaded" || selTake.param_mode === "uploaded")
+    );
+    const uploadedBadge = isUploadedAdopted
+      ? `<span class="cut-uploaded-badge" title="${escapeHtml(t("cut_uploaded_badge_tip"))}">${escapeHtml(t("cut_uploaded_badge"))}</span>`
+      : "";
     div.innerHTML = `
       <div class="cut-item-top">
         <div class="cut-title-wrap">
@@ -906,7 +1497,7 @@ function renderCuts() {
             <input type="checkbox" data-act="adopt" ${isAdopted ? "checked" : ""} />
             <span>${escapeHtml(t("cut_adopt_label"))}</span>
           </label>
-          <span class="cut-num-badge">#${c.number}</span>
+          <span class="cut-num-badge">#${c.number}</span>${uploadedBadge}
           <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>${sceneBadge}${reviewBadge}
         </div>
         <div class="cut-actions">
@@ -926,11 +1517,12 @@ function renderCuts() {
       c.adopted = checked;
       div.classList.toggle("is-unadopted", !checked);
       try {
-        await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
+        const saved = await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ adopted: checked }),
         });
+        syncCutRevisionFromResponse(c, saved);
         renderCuts();
       } catch (err) {
         c.adopted = !checked;
@@ -1014,6 +1606,7 @@ function defaultCutSettings() {
       cw_carry: 22,
       cw_seq_steps: null,
       cw_prompts: [],
+      cw_windows: [],
       guide_video_take_id: "",
       guide_video_frames: 22,
     },
@@ -1135,6 +1728,7 @@ function collectCutSettingsFromForm() {
       cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
       cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
       cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      cw_windows: cleanCwWindowsForPayload(),
       guide_video_take_id: (state.guideVideoTakeId || "").trim(),
       guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
@@ -1193,6 +1787,7 @@ function applyManualParamsToForm(rawMp) {
   if ($("mCwCarry")) $("mCwCarry").value = mp.cw_carry !== undefined && mp.cw_carry !== null ? mp.cw_carry : 22;
   if ($("mCwSeqSteps")) $("mCwSeqSteps").value = mp.cw_seq_steps !== undefined && mp.cw_seq_steps !== null ? mp.cw_seq_steps : "";
   if ($("mCwPrompts")) $("mCwPrompts").value = formatCwPromptsText(mp.cw_prompts);
+  state.cwWindows = normalizeCwWindowsList(mp.cw_windows, mp.cw_prompts);
   state.guideVideoTakeId = typeof mp.guide_video_take_id === "string" ? mp.guide_video_take_id.trim() : "";
   if ($("mGuideVideoFrames")) $("mGuideVideoFrames").value = mp.guide_video_frames !== undefined && mp.guide_video_frames !== null ? mp.guide_video_frames : 22;
   syncContextWindowsUi();
@@ -1270,8 +1865,14 @@ function applyCutSettingsToForm(rawSettings, cutMeta = null) {
     const enN = (s.enhanced_negative_prompt || "").trim();
     if (enP || enN) {
       setEnhancedDisplay(enP, enN, t("enhanced_badge_done"));
-      state.enhancedSourceKey = s.enhanced_source_key || currentEnhanceSourceKey();
-      markEnhancedStale();
+      // A11: Never fabricate a matching key when enhanced_source_key is missing (treat as stale until verified)
+      state.enhancedSourceKey = s.enhanced_source_key || null;
+      if (!state.enhancedSourceKey) {
+        $("enhancedMetaBadge").textContent = "元の入力・参照を確認（生成時に再強化）";
+        $("enhancedMetaBadge").className = "badge badge-warn";
+      } else {
+        markEnhancedStale();
+      }
     } else {
       setEnhancedDisplay("", "", "");
       state.enhancedSourceKey = null;
@@ -1322,6 +1923,7 @@ function flushSaveCutSettings(opts = {}) {
   if (!opts.force && !state.formDirty) {
     return Promise.resolve();
   }
+  const targetProjectId = state.project.id;
   const cut = (state.project.cuts || []).find((c) => c.id === state.selectedCutId);
   if (!cut) return Promise.resolve();
   state.formDirty = false;
@@ -1336,7 +1938,11 @@ function flushSaveCutSettings(opts = {}) {
     link_source: cut.link_source,
     settings: snap,
   };
-  const url = `/api/projects/${state.project.id}/cuts/${cut.id}`;
+  // A10: Send optimistic concurrency expected_revision so Web autosave cannot silently clobber MCP edits
+  if (typeof cut.revision === "number" && cut.revision > 0) {
+    bodyObj.expected_revision = cut.revision;
+  }
+  const url = `/api/projects/${targetProjectId}/cuts/${cut.id}`;
   if (opts.keepalive) {
     try {
       fetch(url, {
@@ -1352,7 +1958,26 @@ function flushSaveCutSettings(opts = {}) {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(bodyObj),
-  }).catch(() => {});
+  })
+    .then((saved) => {
+      if (saved && typeof saved.revision === "number") {
+        cut.revision = saved.revision;
+      }
+      if (saved && typeof saved.updated_at === "number") {
+        cut.updated_at = saved.updated_at;
+      }
+    })
+    .catch((err) => {
+      if (err && err.status === 409) {
+        showToast("他クライアント（MCP等）でカットが更新されたため最新状態を再読込します", 5000);
+        if (state.project && state.project.id === targetProjectId) {
+          loadProject(targetProjectId);
+        }
+      } else {
+        state.formDirty = true;
+        showToast(`カット設定の自動保存に失敗しました: ${(err && err.message) || "通信エラー"}`, 4500);
+      }
+    });
 }
 
 async function ensureSelectedCutRecord() {
@@ -1389,26 +2014,29 @@ async function ensureSelectedCutRecord() {
   return created;
 }
 
+function syncCutRevisionFromResponse(cut, saved) {
+  if (!cut || !saved) return;
+  if (typeof saved.revision === "number") {
+    cut.revision = saved.revision;
+  }
+  if (typeof saved.updated_at === "number") {
+    cut.updated_at = saved.updated_at;
+  }
+}
+
 function resolveCutSelectedTake(cut) {
-  if (!state.project || !cut) return null;
+  if (!state.project || !cut || !cut.active_take_id) return null;
   const takes = state.project.takes || [];
-  if (cut.active_take_id) {
-    const act = takes.find(
-      (t) => t.id === cut.active_take_id && t.status === "done" && (t.video_preview || t.video_master)
-    );
-    if (act) return act;
-  }
-  for (let i = takes.length - 1; i >= 0; i--) {
-    const t = takes[i];
-    if (
-      (t.cut_id === cut.id || t.cut_number === cut.number) &&
-      t.status === "done" &&
-      (t.video_preview || t.video_master)
-    ) {
-      return t;
-    }
-  }
-  return null;
+  // A01 + A02: Honor explicit active_take_id; allow legacy empty cut_id while rejecting cross-cut mismatches
+  return (
+    takes.find(
+      (t) =>
+        t.id === cut.active_take_id &&
+        (!t.cut_id || t.cut_id === cut.id) &&
+        t.status === "done" &&
+        (t.video_preview || t.video_master)
+    ) || null
+  );
 }
 
 function clearPreviewPlayer() {
@@ -1466,6 +2094,19 @@ function selectCut(c, opts = {}) {
 
   renderCuts();
   updateAdjacentKeyframeButtons();
+
+  // Auto-filter right Take History pane to the newly selected cut
+  const histSel = $("historyFilterCut");
+  if (histSel) {
+    if (![...histSel.options].some((o) => o.value === cut.id)) {
+      renderHistoryFilter();
+    }
+    if ([...histSel.options].some((o) => o.value === cut.id)) {
+      histSel.value = cut.id;
+    }
+  }
+  renderHistory();
+  renderCenterCorrectedPanel();
 
   if (selTake) {
     playTake(selTake);
@@ -1625,12 +2266,45 @@ function formatTakeModeLabel(t) {
   return map[t.priority] || `自動(${t.priority || "speed"})`;
 }
 
+function renderHistoryCorrectedStatus() {
+  const el = $("historyCorrectedStatus");
+  if (!el) return;
+  if (!state.project) {
+    el.innerHTML = "";
+    el.className = "history-corrected-status";
+    return;
+  }
+  const filterCut = $("historyFilterCut") ? $("historyFilterCut").value : "all";
+  const targetCutId = filterCut !== "all" ? filterCut : state.selectedCutId;
+  const cut = targetCutId ? (state.project.cuts || []).find((c) => c.id === targetCutId) : null;
+  if (!cut) {
+    const allUploaded = (state.project.takes || []).filter((t) => isUploadedTake(t) && t.status === "done");
+    el.className = "history-corrected-status";
+    el.innerHTML = `<span>補正動画（全カット合計）: <strong>${allUploaded.length}本</strong></span>`;
+    return;
+  }
+  const upTakes = (state.project.takes || []).filter(
+    (t) => t.cut_id === cut.id && isUploadedTake(t) && t.status === "done"
+  );
+  const activeTake = resolveCutSelectedTake(cut);
+  const isUploadedAdopted = isUploadedTake(activeTake);
+  el.className = "history-corrected-status" + (isUploadedAdopted ? " has-adopted" : "");
+  if (!upTakes.length) {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span>補正動画: なし</span>`;
+  } else if (isUploadedAdopted) {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span><span class="badge badge-ok">採用中</span><span>（${upTakes.length}本登録済み・編集は中央ペイン）</span>`;
+  } else {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span><span class="badge badge-muted">未採用</span><span>（${upTakes.length}本登録済み・編集は中央ペイン）</span>`;
+  }
+}
+
 function renderHistory() {
+  renderHistoryCorrectedStatus();
   const list = $("historyList");
   list.innerHTML = "";
   if (!state.project) return;
   const filterCut = $("historyFilterCut").value;
-  let takes = [...state.project.takes].reverse();
+  let takes = [...state.project.takes].reverse().filter((t) => !isUploadedTake(t));
   if (filterCut !== "all") {
     takes = takes.filter((t) => t.cut_id === filterCut);
   }
@@ -1711,7 +2385,6 @@ function renderHistory() {
           ${t.status === "done" ? `<button class="btn btn-xs" data-act="popup">${escapeHtml(window.t("btn_popup_play"))}</button>` : ""}
           <button class="btn btn-xs" data-act="inspect">${escapeHtml(window.t("btn_inspect_take"))}</button>
           <button class="btn btn-xs" data-act="load">${escapeHtml(window.t("btn_load_take"))}</button>
-          ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">${escapeHtml(window.t("btn_adopt"))}</button>` : ""}
         </div>
       </div>
     `;
@@ -1747,21 +2420,6 @@ function renderHistory() {
       e.stopPropagation();
       requestLoadTakeIntoForm(t);
     });
-    const ab = div.querySelector('[data-act="adopt"]');
-    if (ab) {
-      ab.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        await api(`/api/projects/${state.project.id}/cuts/${t.cut_id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            active_take_id: t.id,
-          }),
-        });
-        await loadProject(state.project.id, { preserveForm: true });
-        showToast(`Cut #${t.cut_number} の採用テイクを変更しました（連続レンダリングに反映）`);
-      });
-    }
     list.appendChild(div);
   }
 }
@@ -2543,7 +3201,9 @@ function renderMaterialSlots() {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sfx_files: sfxList }),
-          }).catch(() => {});
+          })
+            .then((saved) => syncCutRevisionFromResponse(curCut, saved))
+            .catch(() => {});
         });
         chip.querySelector('[data-act="prompt"]').addEventListener("click", () => {
           if (window.openAssetPromptModal) window.openAssetPromptModal(entry.asset, dispName);
@@ -2555,7 +3215,9 @@ function renderMaterialSlots() {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sfx_files: sfxList }),
-          }).catch(() => {});
+          })
+            .then((saved) => syncCutRevisionFromResponse(curCut, saved))
+            .catch(() => {});
         });
         sfxSlotEl.appendChild(chip);
       });
@@ -2659,11 +3321,12 @@ async function uploadFilesForSlot(slot, files) {
         const sfxName = customName || file.name.replace(/\.[^.]+$/, "");
         if (customName && nameInputEl) nameInputEl.value = "";
         cut.sfx_files.push({ name: sfxName, asset: asset.id, prompt: "" });
-        await api(`/api/projects/${state.project.id}/cuts/${cut.id}`, {
+        const savedSfx = await api(`/api/projects/${state.project.id}/cuts/${cut.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sfx_files: cut.sfx_files }),
         });
+        syncCutRevisionFromResponse(cut, savedSfx);
         showToast(`効果音を追加しました: ${sfxName}`);
         renderMaterialSlots();
         continue;
@@ -2728,6 +3391,11 @@ function collectRequestPayload() {
       $("enhancedNegPromptText").value.trim()
         ? $("enhancedNegPromptText").value.trim()
         : null,
+    enhanced_source_key:
+      $("autoEnhanceCheck").checked &&
+      state.enhancedSourceKey === currentEnhanceSourceKey()
+        ? state.enhancedSourceKey
+        : null,
     param_mode: state.paramMode,
     priority: priorityEl ? priorityEl.value : "speed",
     audio_mode: $("audioModeSelect").value || "auto",
@@ -2762,6 +3430,7 @@ function collectRequestPayload() {
       cw_carry: $("mCwCarry") ? (Number.isNaN(parseInt($("mCwCarry").value, 10)) ? 22 : parseInt($("mCwCarry").value, 10)) : 22,
       cw_seq_steps: $("mCwSeqSteps") && $("mCwSeqSteps").value.trim() !== "" ? parseInt($("mCwSeqSteps").value, 10) : null,
       cw_prompts: $("mCwPrompts") ? parseCwPromptsText($("mCwPrompts").value) : [],
+      cw_windows: cleanCwWindowsForPayload(),
       guide_video_take_id: (state.guideVideoTakeId || "").trim(),
       guide_video_frames: $("mGuideVideoFrames") ? (parseInt($("mGuideVideoFrames").value, 10) || 22) : 22,
     },
@@ -2837,6 +3506,121 @@ function syncPriorityCardStyles() {
   });
 }
 
+const QUEUE_POLL_ACTIVE_MS = 1000;
+const QUEUE_POLL_IDLE_MS = 3000;
+const QUEUE_POLL_ERROR_MS = 5000;
+
+function resolveJobProjectName(job) {
+  if (!job) return "";
+  if (job.project_name && String(job.project_name).trim()) {
+    return String(job.project_name).trim();
+  }
+  if (job.project_id === "__remote__") return "Remote";
+  if (job.project_id && Array.isArray(state.projects)) {
+    const found = state.projects.find((p) => p.id === job.project_id);
+    if (found && found.name) return found.name;
+  }
+  if (state.project && job.project_id === state.project.id && state.project.name) {
+    return state.project.name;
+  }
+  return "";
+}
+
+function isOtherProjectJob(job) {
+  if (!job || !job.project_id) return false;
+  if (job.project_id === "__remote__") return true;
+  return !state.project || job.project_id !== state.project.id;
+}
+
+function shortProjName(name, maxLen = 18) {
+  if (!name) return "";
+  return name.length > maxLen ? name.slice(0, maxLen - 1) + "…" : name;
+}
+
+function getLiveElapsedSec(job) {
+  if (!job) return 0;
+  const base = Number(job.elapsed_sec || 0);
+  if (job.status === "running" && state.queueFetchedAtMs > 0) {
+    const delta = Math.max(0, (performance.now() - state.queueFetchedAtMs) / 1000);
+    return base + delta;
+  }
+  return Math.max(0, base);
+}
+
+function formatElapsedSec(sec, opts = {}) {
+  const raw = Math.max(0, Number(sec) || 0);
+  const total = Math.floor(raw);
+  if (total < 60) {
+    return opts.showTenths ? `${raw.toFixed(1)}s` : `${total}s`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function getSelectedGpuRunningJob() {
+  const q = state.queue || {};
+  const lanes = Array.isArray(q.lanes) ? q.lanes : [];
+  const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
+  const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
+  return (selLane && selLane.running) || null;
+}
+
+function getPrimaryRunningJob() {
+  const q = state.queue || {};
+  const runningJobs = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
+  return getSelectedGpuRunningJob() || runningJobs[0] || null;
+}
+
+function updateQueueElapsedDisplays() {
+  const q = state.queue || {};
+  const runningJobs = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
+  if (!runningJobs.length) {
+    syncQueueElapsedTicker(false);
+    return;
+  }
+  const primaryRunning = getPrimaryRunningJob();
+  if (primaryRunning) {
+    const elapsedText = formatElapsedSec(getLiveElapsedSec(primaryRunning));
+    const pctEl = $("queuePctText");
+    if (pctEl && !pctEl.classList.contains("hidden")) {
+      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${elapsedText})`;
+    }
+    const jobElapsedEl = $("jobElapsed");
+    if (jobElapsedEl && state.activeJobId === primaryRunning.job_id) {
+      jobElapsedEl.textContent = elapsedText;
+    }
+  }
+  const byId = new Map(runningJobs.map((j) => [j.job_id, j]));
+  document.querySelectorAll("[data-live-elapsed-jid]").forEach((el) => {
+    const job = byId.get(el.dataset.liveElapsedJid);
+    if (job) {
+      el.textContent = formatElapsedSec(getLiveElapsedSec(job));
+    }
+  });
+}
+
+function syncQueueElapsedTicker(hasRunning) {
+  if (hasRunning) {
+    if (!state.queueElapsedTimer) {
+      state.queueElapsedTimer = setInterval(updateQueueElapsedDisplays, 250);
+    }
+  } else if (state.queueElapsedTimer) {
+    clearInterval(state.queueElapsedTimer);
+    state.queueElapsedTimer = null;
+  }
+}
+
 function renderQueueUI() {
   const q = state.queue || {
     lanes: [],
@@ -2862,10 +3646,10 @@ function renderQueueUI() {
 
   const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
   const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
-  const primaryRunning =
-    (selLane && selLane.running) ||
-    runningJobs[0] ||
-    null;
+  const selRunning = (selLane && selLane.running) || null;
+  const primaryRunning = selRunning || runningJobs[0] || null;
+
+  syncQueueElapsedTicker(runningJobs.length > 0);
 
   const bar = $("queueBar");
   const dot = $("queueDot");
@@ -2883,20 +3667,37 @@ function renderQueueUI() {
       bar.classList.add("active");
       dot.className = "queue-dot running";
       const gpuTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)}] `;
-      const multiPrefix = runningCount > 1 ? `(${runningCount} GPU 並列) ` : "";
+      const multiPrefix =
+        runningCount > 1
+          ? `(${runningCount} GPU 並列) `
+          : !selRunning
+            ? "(他GPU稼働中) "
+            : "";
+      const projName = resolveJobProjectName(primaryRunning);
+      const projPrefix = isOtherProjectJob(primaryRunning) && projName ? `[${shortProjName(projName)}] ` : "";
       const cutLabel = `#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}`;
-      curLbl.textContent = `${multiPrefix}${gpuTag}${cutLabel} · ${primaryRunning.phase || t("job_running")}`;
-      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${primaryRunning.elapsed_sec || 0}s)`;
+      curLbl.textContent = `${multiPrefix}${gpuTag}${projPrefix}${cutLabel} · ${primaryRunning.phase || t("job_running")}`;
+      curLbl.title = `${projName ? `[${projName}] ` : ""}${gpuTag}${cutLabel} · ${primaryRunning.phase || ""}`;
+      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${formatElapsedSec(getLiveElapsedSec(primaryRunning))})`;
       pctEl.classList.remove("hidden");
       miniTrack.classList.remove("hidden");
       miniFill.style.width = `${primaryRunning.progress_pct || 0}%`;
-      btnCancelCur.classList.remove("hidden");
-      btnCancelCur.dataset.targetJobId = primaryRunning.job_id;
+      // A05: Only arm the top-bar direct cancel button when the CURRENTLY SELECTED GPU is running
+      if (selRunning) {
+        btnCancelCur.classList.remove("hidden");
+        btnCancelCur.dataset.targetJobId = selRunning.job_id;
+      } else {
+        btnCancelCur.classList.add("hidden");
+        btnCancelCur.dataset.targetJobId = "";
+      }
     } else if (queued.length > 0) {
       bar.classList.add("active");
       dot.className = "queue-dot running";
       const first = queued[0];
-      curLbl.textContent = `[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] #${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
+      const projName = resolveJobProjectName(first);
+      const projPrefix = isOtherProjectJob(first) && projName ? `[${shortProjName(projName)}] ` : "";
+      curLbl.textContent = `[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] ${projPrefix}#${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
+      curLbl.title = `${projName ? `[${projName}] ` : ""}[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] #${first.cut_number} ${first.cut_name || ""}`;
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
@@ -2905,6 +3706,7 @@ function renderQueueUI() {
       bar.classList.remove("active");
       dot.className = "queue-dot idle";
       curLbl.textContent = t("queue_idle");
+      curLbl.title = "";
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
@@ -2935,17 +3737,19 @@ function renderQueueUI() {
 
   updateWorkerResidencyUI(q.worker, q.workers);
 
-  // Update center live job panel for the selected GPU's running job (or first running job)
-  if (primaryRunning) {
-    state.activeJobId = primaryRunning.job_id;
+  // A05: Center live job panel & cancel button target ONLY the selected GPU's running job
+  if (selRunning) {
+    state.activeJobId = selRunning.job_id;
     $("jobPanel").classList.remove("hidden");
     $("btnCancelJob").classList.remove("hidden");
-    const cutTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)} · #${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}] `;
-    $("jobPhase").textContent = cutTag + (primaryRunning.phase || t("job_running"));
-    $("jobElapsed").textContent = `${primaryRunning.elapsed_sec || 0}s`;
-    $("jobProgressBar").style.width = `${primaryRunning.progress_pct || 0}%`;
+    const pName = resolveJobProjectName(selRunning);
+    const pPart = isOtherProjectJob(selRunning) && pName ? `${shortProjName(pName)} · ` : "";
+    const cutTag = `[PCI ${normalizeGpuKey(selRunning.gpu_pci_bus)} · ${pPart}#${selRunning.cut_number} ${selRunning.cut_name || "Cut " + selRunning.cut_number}] `;
+    $("jobPhase").textContent = cutTag + (selRunning.phase || t("job_running"));
+    $("jobElapsed").textContent = formatElapsedSec(getLiveElapsedSec(selRunning));
+    $("jobProgressBar").style.width = `${selRunning.progress_pct || 0}%`;
     const logEl = $("jobLogs");
-    const nextLogs = (primaryRunning.logs || []).join("\n");
+    const nextLogs = (selRunning.logs || []).join("\n");
     if (logEl.textContent !== nextLogs) {
       logEl.textContent = nextLogs;
       logEl.scrollTop = logEl.scrollHeight;
@@ -2953,13 +3757,13 @@ function renderQueueUI() {
   } else {
     state.activeJobId = null;
     $("btnCancelJob").classList.add("hidden");
-    const lastFin =
-      (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey) ||
-      (q.recent || [])[0];
+    const lastFin = (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey);
     if (lastFin && !$("jobPanel").classList.contains("hidden")) {
-      const cutTag = `[PCI ${normalizeGpuKey(lastFin.gpu_pci_bus)} · #${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
+      const pName = resolveJobProjectName(lastFin);
+      const pPart = isOtherProjectJob(lastFin) && pName ? `${shortProjName(pName)} · ` : "";
+      const cutTag = `[PCI ${normalizeGpuKey(lastFin.gpu_pci_bus)} · ${pPart}#${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
       $("jobPhase").textContent = cutTag + (lastFin.phase || lastFin.status);
-      $("jobElapsed").textContent = `${lastFin.elapsed_sec || 0}s`;
+      $("jobElapsed").textContent = formatElapsedSec(lastFin.elapsed_sec || 0, { showTenths: true });
       if (lastFin.status === "done") {
         $("jobProgressBar").style.width = "100%";
       } else if (lastFin.progress_pct !== undefined) {
@@ -2978,14 +3782,31 @@ function renderQueueUI() {
     return;
   }
 
-  const jumpToCutIfPresent = (item) => {
-    if (!state.project || item.project_id !== state.project.id) return;
+  const jumpToCutIfPresent = async (item) => {
+    if (!item || !item.project_id || item.project_id === "__remote__") return;
+    closeQueueDropdown();
+    if (!state.project || item.project_id !== state.project.id) {
+      await flushSaveCutSettings();
+      if (!state.projects.some((p) => p.id === item.project_id)) {
+        try {
+          const data = await api("/api/projects");
+          state.projects = data.projects || [];
+          renderProjectOptions();
+        } catch {}
+      }
+      const sel = $("projectSelect");
+      if (sel && [...sel.options].some((o) => o.value === item.project_id)) {
+        sel.value = item.project_id;
+      }
+      state.selectedCutId = null;
+      await loadProject(item.project_id);
+    }
+    if (!state.project) return;
     const found = (state.project.cuts || []).find(
       (c) => c.id === item.cut_id || c.number === item.cut_number
     );
     if (found) {
       selectCut(found);
-      closeQueueDropdown();
     }
   };
 
@@ -3039,11 +3860,15 @@ function renderQueueUI() {
     grp.appendChild(head);
 
     if (lRun) {
+      const runProjName = resolveJobProjectName(lRun);
+      const runOther = isOtherProjectJob(lRun);
+      const runCanJump = lRun.project_id && lRun.project_id !== "__remote__";
       const card = document.createElement("div");
-      card.className = "queue-item is-running";
+      card.className = "queue-item is-running" + (runOther ? " is-other-proj" : "");
       card.innerHTML = `
         <div class="queue-item-top">
-          <div class="queue-item-title" style="cursor:pointer">
+          <div class="queue-item-title" style="cursor:${runCanJump ? "pointer" : "default"}" title="${runCanJump ? escapeHtml((runProjName ? `[${runProjName}] ` : "") + "クリックで該当プロジェクト・カットへ移動") : ""}">
+            ${runProjName ? `<span class="badge queue-proj-badge${runOther ? " is-other-proj" : ""}" title="${escapeHtml(runProjName)}">${escapeHtml(runProjName)}</span>` : ""}
             <span class="cut-num-badge">#${lRun.cut_number}</span>
             <span class="queue-item-cutname">${escapeHtml(lRun.cut_name || "Cut " + lRun.cut_number)}</span>
             <span class="badge badge-accent">${lRun.progress_pct || 0}%</span>
@@ -3052,14 +3877,16 @@ function renderQueueUI() {
         </div>
         <div class="queue-item-phase">
           <span>${escapeHtml(lRun.phase || "")}</span>
-          <span>${lRun.elapsed_sec || 0}s</span>
+          <span data-live-elapsed-jid="${escapeHtml(lRun.job_id)}">${formatElapsedSec(getLiveElapsedSec(lRun))}</span>
         </div>
         <div class="queue-mini-track"><div class="queue-mini-fill" style="width:${lRun.progress_pct || 0}%"></div></div>
         ${lRun.specs ? `<div class="queue-item-meta">${escapeHtml(lRun.specs)}</div>` : ""}
         ${lRun.summary ? `<div class="queue-item-summary">${escapeHtml(lRun.summary)}</div>` : ""}
         ${lRun.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(lRun.prompt_preview)}</div>` : ""}
       `;
-      card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(lRun));
+      if (runCanJump) {
+        card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(lRun));
+      }
       card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
         e.stopPropagation();
         cancelJobById(lRun.job_id);
@@ -3071,12 +3898,16 @@ function renderQueueUI() {
       lQueued.forEach((item, idx) => {
         const pos = item.queue_position || idx + 1;
         const posLabel = pos === 1 ? t("queue_order_next", { pos }) : t("queue_order_n", { pos });
+        const qProjName = resolveJobProjectName(item);
+        const qOther = isOtherProjectJob(item);
+        const qCanJump = item.project_id && item.project_id !== "__remote__";
         const card = document.createElement("div");
-        card.className = "queue-item";
+        card.className = "queue-item" + (qOther ? " is-other-proj" : "");
         card.innerHTML = `
           <div class="queue-item-top">
-            <div class="queue-item-title" style="cursor:pointer">
+            <div class="queue-item-title" style="cursor:${qCanJump ? "pointer" : "default"}" title="${qCanJump ? escapeHtml((qProjName ? `[${qProjName}] ` : "") + "クリックで該当プロジェクト・カットへ移動") : ""}">
               <span class="badge badge-warn">${escapeHtml(posLabel)}</span>
+              ${qProjName ? `<span class="badge queue-proj-badge${qOther ? " is-other-proj" : ""}" title="${escapeHtml(qProjName)}">${escapeHtml(qProjName)}</span>` : ""}
               <span class="cut-num-badge">#${item.cut_number}</span>
               <span class="queue-item-cutname">${escapeHtml(item.cut_name || "Cut " + item.cut_number)}</span>
             </div>
@@ -3086,7 +3917,9 @@ function renderQueueUI() {
           ${item.summary ? `<div class="queue-item-summary">${escapeHtml(item.summary)}</div>` : ""}
           ${item.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(item.prompt_preview)}</div>` : ""}
         `;
-        card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+        if (qCanJump) {
+          card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+        }
         card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
           e.stopPropagation();
           cancelJobById(item.job_id);
@@ -3115,6 +3948,7 @@ async function applyQueueSnapshot(q, opts = {}) {
   if (!q) return;
   const prevTracked = new Map(state.trackedActiveJobs);
   state.queue = q;
+  state.queueFetchedAtMs = performance.now();
   updateWorkerResidencyUI(q.worker, q.workers);
 
   const nextTracked = new Map();
@@ -3142,13 +3976,42 @@ async function applyQueueSnapshot(q, opts = {}) {
       finishedIds.push(jid);
     }
   }
-  if (!finishedIds.length) return;
+
+  // Also detect externally started jobs (e.g., via MCP / another tab) for the currently viewed project
+  let startedInCurProj = false;
+  if (state.project) {
+    for (const [jid, job] of nextTracked.entries()) {
+      const prev = prevTracked.get(jid);
+      if (job.project_id === state.project.id && (!prev || prev.status !== job.status)) {
+        startedInCurProj = true;
+        break;
+      }
+    }
+  }
+
+  if (!finishedIds.length) {
+    if (startedInCurProj && state.project) {
+      await loadProject(state.project.id, { preserveForm: true });
+    }
+    return;
+  }
 
   const recentMap = new Map((q.recent || []).map((r) => [r.job_id, r]));
+  const finishedObjs = finishedIds.map((jid) => recentMap.get(jid) || prevTracked.get(jid)).filter(Boolean);
+  const curProjAffected = !!(
+    state.project && finishedObjs.some((fin) => fin.project_id === state.project.id)
+  );
   let refreshedProj = false;
-  if (state.project) {
+  // A04: Only reload the currently displayed project when a finished job belongs to it
+  if (curProjAffected && state.project) {
     await loadProjects(state.project.id, { preserveForm: true });
     refreshedProj = true;
+  } else {
+    try {
+      const data = await api("/api/projects");
+      state.projects = data.projects || [];
+      renderProjectOptions();
+    } catch {}
   }
   try {
     const g = await api("/api/gpus");
@@ -3163,22 +4026,25 @@ async function applyQueueSnapshot(q, opts = {}) {
   for (const jid of finishedIds) {
     const fin = recentMap.get(jid) || prevTracked.get(jid);
     if (!fin) continue;
-    const cutTag = `Cut #${fin.cut_number}`;
+    const pName = resolveJobProjectName(fin);
+    const pPrefix = isOtherProjectJob(fin) && pName ? `[${shortProjName(pName)}] ` : "";
+    const cutTag = `${pPrefix}Cut #${fin.cut_number}`;
     if (fin.status === "done") {
       if (refreshedProj && state.project && fin.project_id === state.project.id) {
         const take = state.project.takes.find((x) => x.id === fin.take_id);
         if (take && (!state.selectedCutId || state.selectedCutId === take.cut_id)) {
           playTake(take);
+          // A11: Verify full source key (prompt + ref images + videos + style + audio), not just prompt text
           if (
             (take.enhanced_prompt || take.enhanced_negative_prompt) &&
-            (take.prompt || "").trim() === $("promptText").value.trim()
+            enhanceSourceKeyFromTake(take) === currentEnhanceSourceKey()
           ) {
             setEnhancedDisplay(take.enhanced_prompt, take.enhanced_negative_prompt, "自動強化済");
             state.enhancedSourceKey = currentEnhanceSourceKey();
           }
         }
       }
-      showToast(`${cutTag} の生成完了 (${fin.elapsed_sec}秒)`);
+      showToast(`${cutTag} の生成完了 (${formatElapsedSec(fin.elapsed_sec || 0, { showTenths: true })})`);
     } else if (fin.status === "cancelled") {
       showToast(`${cutTag} をキャンセルしました`);
     } else if (fin.status === "failed") {
@@ -3210,11 +4076,26 @@ async function cancelJobById(jobId) {
 }
 
 async function clearWaitingQueue(gpuPciBus = null) {
+  if (!gpuPciBus) {
+    const waiting = (state.queue && state.queue.queued) || [];
+    const hasOtherProj = waiting.some((j) => isOtherProjectJob(j));
+    const gpus = new Set(waiting.map((j) => normalizeGpuKey(j.gpu_pci_bus)));
+    if (hasOtherProj || gpus.size > 1) {
+      const ok = await showConfirmDialog({
+        title: "全GPUの待機キュー一括キャンセル",
+        message: `待機中ジョブ ${waiting.length} 件（${gpus.size} GPU${hasOtherProj ? "・他プロジェクト含む" : ""}）をすべてキャンセルしますか？`,
+        detail: "特定のGPUだけ解除する場合は、各GPU横の「待機解除」ボタンを使用してください。",
+        confirmText: "すべてキャンセル",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+  }
   try {
     const res = await api("/api/queue/clear", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(gpuPciBus ? { gpu_pci_bus: gpuPciBus } : {}),
+      body: JSON.stringify(gpuPciBus ? { gpu_pci_bus: gpuPciBus } : { all: true }),
     });
     if (res.queue) {
       await applyQueueSnapshot(res.queue, { skipCompletionEvents: true });
@@ -3230,23 +4111,47 @@ async function clearWaitingQueue(gpuPciBus = null) {
   }
 }
 
+function scheduleNextQueuePoll(delayMs) {
+  if (state.jobTimer) {
+    clearTimeout(state.jobTimer);
+    state.jobTimer = null;
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    return;
+  }
+  state.jobTimer = setTimeout(() => {
+    state.jobTimer = null;
+    refreshQueueNow();
+  }, delayMs);
+}
+
+async function refreshQueueNow(opts = {}) {
+  if (state.queuePollInFlight) return;
+  if (state.jobTimer) {
+    clearTimeout(state.jobTimer);
+    state.jobTimer = null;
+  }
+  state.queuePollInFlight = true;
+  let nextDelay = QUEUE_POLL_IDLE_MS;
+  try {
+    const q = await api("/api/queue");
+    await applyQueueSnapshot(q, opts);
+    nextDelay = q && q.active_count > 0 ? QUEUE_POLL_ACTIVE_MS : QUEUE_POLL_IDLE_MS;
+  } catch {
+    nextDelay = QUEUE_POLL_ERROR_MS;
+  } finally {
+    state.queuePollInFlight = false;
+    scheduleNextQueuePoll(nextDelay);
+  }
+}
+
+function startQueueBackgroundPolling() {
+  const hasActive = !!(state.queue && state.queue.active_count > 0);
+  scheduleNextQueuePoll(hasActive ? QUEUE_POLL_ACTIVE_MS : QUEUE_POLL_IDLE_MS);
+}
+
 function ensureQueuePolling() {
-  if (state.jobTimer) return;
-  const poll = async () => {
-    try {
-      const q = await api("/api/queue");
-      await applyQueueSnapshot(q);
-      if (!q.active_count) {
-        clearInterval(state.jobTimer);
-        state.jobTimer = null;
-      }
-    } catch {
-      clearInterval(state.jobTimer);
-      state.jobTimer = null;
-    }
-  };
-  poll();
-  state.jobTimer = setInterval(poll, 1000);
+  refreshQueueNow();
 }
 
 function findAdjacentCutTake(direction) {
@@ -3257,39 +4162,22 @@ function findAdjacentCutTake(direction) {
   const cuts = state.project.cuts || [];
 
   const doneTakeForCut = (cut) => {
-    if (cut.active_take_id) {
-      const act = takes.find(
-        (t) => t.id === cut.active_take_id && t.status === "done" && (t.video_master || t.video_preview)
-      );
-      if (act) return act;
-    }
-    for (let i = takes.length - 1; i >= 0; i--) {
-      const t = takes[i];
-      if (
-        (t.cut_id === cut.id || t.cut_number === cut.number) &&
-        t.status === "done" &&
-        (t.video_master || t.video_preview)
-      ) {
-        return t;
-      }
-    }
-    return null;
+    if (!cut.active_take_id) return null;
+    return (
+      takes.find(
+        (t) =>
+          t.id === cut.active_take_id &&
+          t.cut_id === cut.id &&
+          t.status === "done" &&
+          (t.video_master || t.video_preview)
+      ) || null
+    );
   };
 
   const byNum = new Map();
   for (const c of cuts) {
     const t = doneTakeForCut(c);
     if (t) byNum.set(c.number, { cut: c, take: t });
-  }
-  // Fallback: also include done takes whose cut entry was removed from the cut list
-  for (let i = takes.length - 1; i >= 0; i--) {
-    const t = takes[i];
-    if (t.status === "done" && (t.video_master || t.video_preview) && !byNum.has(t.cut_number)) {
-      byNum.set(t.cut_number, {
-        cut: { id: t.cut_id, number: t.cut_number, name: t.cut_name || `Cut ${t.cut_number}` },
-        take: t,
-      });
-    }
   }
   const candidates = [...byNum.values()].sort((a, b) => a.cut.number - b.cut.number);
 
@@ -3717,7 +4605,10 @@ function bindEvents() {
     closeSettingsMenu();
     queueDd.classList.toggle("hidden", !open);
     queueToggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) renderQueueUI();
+    if (open) {
+      renderQueueUI();
+      refreshQueueNow();
+    }
   };
   queueToggleBtn.addEventListener("click", toggleQueueDropdown);
   $("queueBarSummary").addEventListener("click", toggleQueueDropdown);
@@ -3727,8 +4618,6 @@ function bindEvents() {
     const targetId = e.currentTarget.dataset.targetJobId;
     if (targetId) {
       cancelJobById(targetId);
-    } else if (state.queue && state.queue.running) {
-      cancelJobById(state.queue.running.job_id);
     }
   });
   $("btnQueueClearWaiting").addEventListener("click", (e) => {
@@ -3772,6 +4661,23 @@ function bindEvents() {
     await flushSaveCutSettings();
     state.selectedCutId = null;
     await loadProject(e.target.value);
+    renderQueueUI();
+    refreshQueueNow();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state.jobTimer) {
+        clearTimeout(state.jobTimer);
+        state.jobTimer = null;
+      }
+    } else {
+      refreshQueueNow();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (!document.hidden) {
+      refreshQueueNow();
+    }
   });
   window.addEventListener("beforeunload", () => {
     flushSaveCutSettings({ keepalive: true });
@@ -3886,6 +4792,8 @@ function bindEvents() {
     });
     $("pdTabBasic").classList.toggle("hidden", tab !== "basic");
     $("pdTabScript").classList.toggle("hidden", tab !== "script");
+    if ($("pdTabScriptHist")) $("pdTabScriptHist").classList.toggle("hidden", tab !== "script_history");
+    if ($("pdTabPrevizHist")) $("pdTabPrevizHist").classList.toggle("hidden", tab !== "previz_history");
   }
   document.querySelectorAll(".pd-tab").forEach((b) => {
     b.addEventListener("click", () => setPdTab(b.dataset.pdTab));
@@ -4066,13 +4974,23 @@ function bindEvents() {
     }
   }
 
+  function isPdExpandTextKind(kind) {
+    return kind === "script" || kind === "pd_comment" || kind === "cd_comment";
+  }
+
   function closePdExpandModal() {
     if (pdExpandState.kind === "script") {
       $("pdScriptInput").value = $("pdExpandScriptInput").value;
       const pv = $("pdScriptPreview");
-      if (pv && !pv.classList.contains("hidden")) {
-        setMdFieldMode("pdScript", "preview");
-      }
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("pdScript", "preview");
+    } else if (pdExpandState.kind === "pd_comment") {
+      $("pdCommentInput").value = $("pdExpandScriptInput").value;
+      const pv = $("pdCommentPreview");
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("pdComment", "preview");
+    } else if (pdExpandState.kind === "cd_comment") {
+      $("cdCommentInput").value = $("pdExpandScriptInput").value;
+      const pv = $("cdCommentPreview");
+      if (pv && !pv.classList.contains("hidden")) setMdFieldMode("cdComment", "preview");
     }
     pdExpandState.kind = null;
     $("pdExpandModal").classList.add("hidden");
@@ -4082,17 +5000,28 @@ function bindEvents() {
     if (!state.project) return;
     pdExpandState.kind = kind;
     pdExpandState.search = "";
-    const isScript = kind === "script";
-    $("pdExpandScriptPane").classList.toggle("hidden", !isScript);
-    $("pdExpandScriptModes").classList.toggle("hidden", !isScript);
-    $("btnPdExpandSaveScript").classList.toggle("hidden", !isScript);
-    $("pdExpandHistPane").classList.toggle("hidden", isScript);
+    const isText = isPdExpandTextKind(kind);
+    $("pdExpandScriptPane").classList.toggle("hidden", !isText);
+    $("pdExpandScriptModes").classList.toggle("hidden", !isText);
+    $("btnPdExpandSaveScript").classList.toggle("hidden", !isText);
+    $("pdExpandHistPane").classList.toggle("hidden", isText);
 
-    if (isScript) {
-      $("pdExpandTitle").textContent = `${t("pd_script_label")} — ${state.project.name || ""}`;
-      $("pdExpandScriptInput").value = $("pdScriptInput").value;
-      const initialMode = $("pdScriptInput").value.trim() ? "preview" : "raw";
-      setPdExpandScriptMode(initialMode);
+    if (isText) {
+      let srcVal = "";
+      if (kind === "script") {
+        $("pdExpandTitle").textContent = `${t("pd_script_label")} — ${state.project.name || ""}`;
+        srcVal = $("pdScriptInput").value;
+      } else if (kind === "pd_comment") {
+        $("pdExpandTitle").textContent = `📝 ${t("pd_comment_label")} — ${state.project.name || ""}`;
+        srcVal = $("pdCommentInput").value;
+      } else if (kind === "cd_comment") {
+        const cutNum = $("cdNumberInput") ? $("cdNumberInput").value : "";
+        const cutName = $("cdNameInput") ? $("cdNameInput").value : "";
+        $("pdExpandTitle").textContent = `💬 Cut #${cutNum}${cutName ? ` (${cutName})` : ""} ${t("cd_comment_label")}`;
+        srcVal = $("cdCommentInput").value;
+      }
+      $("pdExpandScriptInput").value = srcVal;
+      setPdExpandScriptMode(srcVal.trim() ? "preview" : "raw");
     } else {
       const isScriptHist = kind === "script_history";
       $("pdExpandTitle").textContent = `${isScriptHist ? t("pd_script_hist_label") : t("pd_previz_hist_label")} — ${state.project.name || ""}`;
@@ -4107,6 +5036,8 @@ function bindEvents() {
   }
 
   $("btnExpandPdScript").addEventListener("click", () => openPdExpandModal("script"));
+  if ($("btnExpandPdComment")) $("btnExpandPdComment").addEventListener("click", () => openPdExpandModal("pd_comment"));
+  if ($("btnExpandCdComment")) $("btnExpandCdComment").addEventListener("click", () => openPdExpandModal("cd_comment"));
   $("btnExpandPdScriptHist").addEventListener("click", () => openPdExpandModal("script_history"));
   $("btnExpandPdPrevizHist").addEventListener("click", () => openPdExpandModal("previz_history"));
   $("btnClosePdExpand").addEventListener("click", closePdExpandModal);
@@ -4118,25 +5049,57 @@ function bindEvents() {
     btn.addEventListener("click", () => setPdExpandScriptMode(btn.dataset.expMode));
   });
   $("pdExpandScriptInput").addEventListener("input", () => {
-    $("pdScriptInput").value = $("pdExpandScriptInput").value;
+    const val = $("pdExpandScriptInput").value;
+    if (pdExpandState.kind === "script") $("pdScriptInput").value = val;
+    else if (pdExpandState.kind === "pd_comment") $("pdCommentInput").value = val;
+    else if (pdExpandState.kind === "cd_comment") $("cdCommentInput").value = val;
     if (pdExpandState.scriptMode !== "raw") {
       renderPdExpandScriptPreview();
     }
   });
   $("btnPdExpandSaveScript").addEventListener("click", async () => {
     if (!state.project) return;
-    const scriptText = $("pdExpandScriptInput").value;
-    $("pdScriptInput").value = scriptText;
+    const textVal = $("pdExpandScriptInput").value;
     try {
-      const updated = await api(`/api/projects/${state.project.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script: scriptText }),
-      });
-      state.project.script = updated.script || "";
-      state.project.updated_at = updated.updated_at;
-      $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
-      showToast("プロジェクト脚本を保存しました");
+      if (pdExpandState.kind === "script") {
+        $("pdScriptInput").value = textVal;
+        const updated = await api(`/api/projects/${state.project.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ script: textVal }),
+        });
+        state.project.script = updated.script || "";
+        state.project.updated_at = updated.updated_at;
+        $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+        showToast("プロジェクト脚本を保存しました");
+      } else if (pdExpandState.kind === "pd_comment") {
+        $("pdCommentInput").value = textVal;
+        const updated = await api(`/api/projects/${state.project.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ comment: textVal }),
+        });
+        state.project.comment = updated.comment || "";
+        state.project.updated_at = updated.updated_at;
+        $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+        showToast("プロジェクトコメントを保存しました");
+      } else if (pdExpandState.kind === "cd_comment") {
+        $("cdCommentInput").value = textVal;
+        if (editingCutDetailsId) {
+          const updated = await api(`/api/projects/${state.project.id}/cuts/${editingCutDetailsId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ comment: textVal }),
+          });
+          const c = (state.project.cuts || []).find((x) => x.id === editingCutDetailsId);
+          if (c) {
+            c.comment = updated.comment || textVal;
+            syncCutRevisionFromResponse(c, updated);
+          }
+          if ($("cdUpdatedAt") && updated.updated_at) $("cdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+          showToast("カットコメントを保存しました");
+        }
+      }
     } catch (e) {
       showToast(`保存失敗: ${e.message}`, 5000);
     }
@@ -4164,7 +5127,7 @@ function bindEvents() {
   $("btnPdExpandCopy").addEventListener("click", async () => {
     if (!state.project) return;
     let text = "";
-    if (pdExpandState.kind === "script") {
+    if (isPdExpandTextKind(pdExpandState.kind)) {
       text = $("pdExpandScriptInput").value;
     } else if (pdExpandState.kind === "script_history" || pdExpandState.kind === "previz_history") {
       const entries = pdExpandState.kind === "script_history"
@@ -4786,10 +5749,22 @@ function bindEvents() {
   // Unified Project History & Review Notes Summary Modal
   const reviewSummaryState = {
     data: null,
+    tab: "script_history", // script_history | previz_history | cuts
     filter: "all", // all | review_notes | revision_history | with_any
     search: "",
     showScript: false,
   };
+
+  function setReviewSummaryTab(tab) {
+    reviewSummaryState.tab = tab;
+    document.querySelectorAll("[data-rs-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rsTab === tab);
+    });
+    if ($("rsCutFilterGroup")) {
+      $("rsCutFilterGroup").classList.toggle("hidden", tab !== "cuts");
+    }
+    renderReviewSummaryBody();
+  }
 
   function renderReviewSummaryBody() {
     const d = reviewSummaryState.data;
@@ -4800,10 +5775,17 @@ function bindEvents() {
     statsEl.innerHTML = `
       <span class="badge">脚本更新: ${st.script_history_count ?? 0}件</span>
       <span class="badge">プリビズ更新: ${st.previz_history_count ?? 0}件</span>
-      <span class="badge">全カット: ${st.total_cuts ?? 0}</span>
+      <span class="badge">カット更新: ${st.total_cuts ?? 0}</span>
       <span class="badge" style="border-color:rgba(245,158,11,.5);color:#fbbf24">指摘事項あり: ${st.cuts_with_review_notes ?? 0}カット</span>
       <span class="badge">修正歴あり: ${st.cuts_with_revisions ?? 0}カット</span>
     `;
+    if ($("rsTabScriptCount")) $("rsTabScriptCount").textContent = String(st.script_history_count ?? 0);
+    if ($("rsTabPrevizCount")) $("rsTabPrevizCount").textContent = String(st.previz_history_count ?? 0);
+    if ($("rsTabCutsCount")) $("rsTabCutsCount").textContent = String(st.total_cuts ?? 0);
+    if ($("rsCutFilterGroup")) {
+      $("rsCutFilterGroup").classList.toggle("hidden", reviewSummaryState.tab !== "cuts");
+    }
+
     const q = reviewSummaryState.search.trim().toLowerCase();
     const matchText = (txt) => !q || String(txt || "").toLowerCase().includes(q);
 
@@ -4844,10 +5826,16 @@ function bindEvents() {
       bodyEl.appendChild(sec);
     };
 
-    renderHistSec("📝 脚本更新歴", d.script_history);
-    renderHistSec("🎬 プリビズ更新歴", d.previz_history);
+    if (reviewSummaryState.tab === "script_history") {
+      renderHistSec("📝 脚本更新歴", d.script_history);
+      return;
+    }
+    if (reviewSummaryState.tab === "previz_history") {
+      renderHistSec("🎬 プリビズ更新歴", d.previz_history);
+      return;
+    }
 
-    // Unified Per-Cut Revision History & Review Notes
+    // Unified Per-Cut Revision History & Review Notes (カット更新 tab)
     const cutSec = document.createElement("div");
     cutSec.className = "rs-section";
     const cuts = (d.cuts || []).filter((c) => {
@@ -4863,7 +5851,7 @@ function bindEvents() {
       return true;
     });
     const h3 = document.createElement("h3");
-    h3.textContent = `✂ カット別 修正内容歴・指摘事項歴 (${cuts.length}件)`;
+    h3.textContent = `✂ カット更新（修正内容歴・指摘事項歴: ${cuts.length}件）`;
     cutSec.appendChild(h3);
 
     if (!cuts.length) {
@@ -4930,6 +5918,9 @@ function bindEvents() {
   $("btnCloseReviewSummaryFoot").addEventListener("click", closeReviewSummaryModal);
   $("reviewSummaryModal").addEventListener("click", (e) => {
     if (e.target === $("reviewSummaryModal")) closeReviewSummaryModal();
+  });
+  document.querySelectorAll("[data-rs-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setReviewSummaryTab(btn.dataset.rsTab));
   });
   document.querySelectorAll("[data-rs-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5427,6 +6418,195 @@ function bindEvents() {
       scheduleSaveCutSettings();
     });
   }
+
+  // Center Generator Tabs (Standard vs Context Windows Long Clip)
+  document.querySelectorAll(".gen-mode-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setGenTab(btn.dataset.genTab));
+  });
+  document.querySelectorAll(".cw-len-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetFrames = parseInt(btn.dataset.cwFrames, 10);
+      if (!targetFrames) return;
+      if ($("mCwMode")) $("mCwMode").value = "on";
+      setDurationMode("frames");
+      if ($("framesInput")) {
+        $("framesInput").max = "1569";
+        $("framesInput").value = String(targetFrames);
+      }
+      syncContextWindowsUi();
+      updateDurationDisplay();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+    });
+  });
+  if ($("btnCwCopyGlobalRefs")) {
+    $("btnCwCopyGlobalRefs").addEventListener("click", () => {
+      const imgs = [...((state.assets && state.assets.ref_images) || [])];
+      if (!imgs.length) {
+        showToast("通常タブに参照画像が設定されていません", 3000);
+        return;
+      }
+      const specs = computeCwWindowSpecs();
+      while (state.cwWindows.length < specs.length) {
+        state.cwWindows.push({ prompt: "", ref_images: [], ref_videos: [] });
+      }
+      for (let i = 0; i < specs.length; i++) {
+        state.cwWindows[i].ref_images = [...imgs];
+      }
+      renderCwWindowsEditor();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+      showToast(`参照画像 ${imgs.length} 枚を全 ${specs.length} 窓へコピーしました`, 2500);
+    });
+  }
+  if ($("btnCwClearWindows")) {
+    $("btnCwClearWindows").addEventListener("click", () => {
+      state.cwWindows = [];
+      renderCwWindowsEditor();
+      schedulePlanPreview();
+      scheduleSaveCutSettings();
+      showToast("窓別設定をクリアしました", 2500);
+    });
+  }
+
+  // Upload Corrected/Edited Video as Take (Button + Drag & Drop)
+  async function uploadCorrectedTakeVideo(file) {
+    if (!state.project || !file) return;
+    await ensureSelectedCutRecord();
+    const targetProjectId = state.project.id;
+    const cutId = state.selectedCutId || "";
+    const autoAdopt = $("uploadTakeAutoAdopt") ? $("uploadTakeAutoAdopt").checked : true;
+    showToast(`「${file.name}」をアップロード＆プレビュー変換中...`, 15000);
+    try {
+      const qs = new URLSearchParams();
+      if (cutId) qs.set("cut_id", cutId);
+      qs.set("adopt", autoAdopt ? "true" : "false");
+      const res = await api(`/api/projects/${targetProjectId}/takes/upload?${qs.toString()}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Filename": encodeURIComponent(file.name || "corrected.mp4"),
+        },
+        body: file,
+      });
+      // A04: Only refresh/preview in the active view if the user is still on the same project
+      if (state.project && state.project.id === targetProjectId) {
+        await loadProject(targetProjectId, { preserveForm: true });
+        if (res && res.take) {
+          const freshTake = (state.project.takes || []).find((x) => x.id === res.take.id) || res.take;
+          if (freshTake) {
+            state.centerCorrectedTakeId = freshTake.id;
+            playCenterCorrectedTake(freshTake);
+            playTake(freshTake);
+          }
+        }
+        renderCenterCorrectedPanel();
+      }
+      showToast(
+        autoAdopt
+          ? `補正動画「${file.name}」を登録し、採用動画に設定しました`
+          : `補正動画「${file.name}」を登録しました`,
+        4000
+      );
+    } catch (e) {
+      showToast(`補正動画アップロード失敗: ${e.message}`, 5500);
+    }
+  }
+  if ($("centerAdoptTakeSelect")) {
+    $("centerAdoptTakeSelect").addEventListener("change", async (e) => {
+      const cut = getSelectedCutRecord();
+      const tid = e.target.value;
+      if (!cut || !tid) return;
+      const tk = (state.project && state.project.takes || []).find((x) => x.id === tid);
+      await setCutActiveTake(
+        cut.id,
+        tid,
+        tk && isUploadedTake(tk)
+          ? `Cut #${cut.number} の採用動画を補正動画へ変更しました`
+          : `Cut #${cut.number} の採用動画を変更しました（連続レンダリングに反映）`
+      );
+    });
+  }
+  if ($("genHeadCorrectedBadge")) {
+    $("genHeadCorrectedBadge").addEventListener("click", () => {
+      if (state.genTab !== "standard") setGenTab("standard");
+      const sec = $("centerCorrectedSection");
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+  if ($("btnCenterCorrectedPopup")) {
+    $("btnCenterCorrectedPopup").addEventListener("click", () => {
+      const tid = $("btnCenterCorrectedPopup").dataset.takeId || state.centerCorrectedTakeId;
+      const tk = (state.project && state.project.takes || []).find((x) => x.id === tid);
+      if (tk) openTakeVideoPopup(tk);
+    });
+  }
+  if ($("uploadTakeVideoInput")) {
+    $("uploadTakeVideoInput").addEventListener("change", async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (f) await uploadCorrectedTakeVideo(f);
+    });
+  }
+  if ($("uploadTakeDropZone")) {
+    const dz = $("uploadTakeDropZone");
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("drag-over");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+    dz.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag-over");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) await uploadCorrectedTakeVideo(f);
+    });
+  }
+
+  // Draggable Left & Right Workspace Pane Splitters (persisted in localStorage)
+  (function initPaneSplitters() {
+    const ws = document.querySelector(".workspace");
+    const spL = $("splitterLeft");
+    const spR = $("splitterRight");
+    if (!ws || !spL || !spR) return;
+    const savedL = parseInt(localStorage.getItem("h3rust_pane_left_w") || "", 10);
+    const savedR = parseInt(localStorage.getItem("h3rust_pane_right_w") || "", 10);
+    if (savedL >= 200 && savedL <= 560) ws.style.setProperty("--pane-left-w", `${savedL}px`);
+    if (savedR >= 300 && savedR <= 760) ws.style.setProperty("--pane-right-w", `${savedR}px`);
+
+    const bindSplitter = (el, side, defW, minW, maxW, lsKey) => {
+      el.addEventListener("dblclick", () => {
+        ws.style.setProperty(side === "left" ? "--pane-left-w" : "--pane-right-w", `${defW}px`);
+        localStorage.removeItem(lsKey);
+      });
+      el.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        el.setPointerCapture(ev.pointerId);
+        el.classList.add("dragging");
+        const startX = ev.clientX;
+        const paneEl = side === "left" ? document.querySelector(".panel-left") : document.querySelector(".panel-right");
+        const startW = paneEl ? paneEl.getBoundingClientRect().width : defW;
+        const onMove = (mv) => {
+          const dx = mv.clientX - startX;
+          const nextW = Math.round(Math.max(minW, Math.min(maxW, side === "left" ? startW + dx : startW - dx)));
+          ws.style.setProperty(side === "left" ? "--pane-left-w" : "--pane-right-w", `${nextW}px`);
+        };
+        const onUp = () => {
+          el.classList.remove("dragging");
+          el.removeEventListener("pointermove", onMove);
+          el.removeEventListener("pointerup", onUp);
+          el.removeEventListener("pointercancel", onUp);
+          const finalW = paneEl ? Math.round(paneEl.getBoundingClientRect().width) : defW;
+          localStorage.setItem(lsKey, String(finalW));
+        };
+        el.addEventListener("pointermove", onMove);
+        el.addEventListener("pointerup", onUp);
+        el.addEventListener("pointercancel", onUp);
+      });
+    };
+    bindSplitter(spL, "left", 280, 200, 560, "h3rust_pane_left_w");
+    bindSplitter(spR, "right", 460, 300, 760, "h3rust_pane_right_w");
+  })();
 
   if ($("btnRefreshModels")) {
     $("btnRefreshModels").addEventListener("click", async () => {
@@ -6237,7 +7417,7 @@ function bindEvents() {
       const rawEnd = ins.trim_end_sec != null ? ins.trim_end_sec : srcDur;
       const en = Math.max(st + 0.05, Math.min(srcDur, rawEnd));
       const posLabel = ins.position === "opening" ? "OP" : ins.position === "ending" ? "ED" : "間";
-      const disp = ins.name || ins.orig_name || ins.asset_id.slice(0, 8);
+      const disp = ins.name || ins.orig_name || (ins.asset_id || "").slice(0, 8);
       items.push({
         key: `ins:${ins.id}`,
         type: "insert",
@@ -6922,6 +8102,8 @@ function bindEvents() {
       if (!c.adopted) badges.push("採用OFF");
       if (!inRange) badges.push("範囲外");
       if (!c.has_video) badges.push("未生成");
+      if (c.source_warning === "master_missing") badges.push("プレビューのみ");
+      if (c.probe_warning) badges.push("推定尺");
       if (c.duration_sec != null) badges.push(`尺 ${c.duration_sec}s`);
       if (c.width && c.height) badges.push(`${c.width}×${c.height}`);
       if (c.auto_trim_end_sec != null) badges.push(`自動連結終了 ${c.auto_trim_end_sec}s`);
@@ -7053,7 +8235,7 @@ function bindEvents() {
     const vw = Math.max(320, scroller.clientWidth - 48);
     const ideal = Math.max(20, Math.min(150, Math.floor(vw / seqEditState.totalDur)));
     seqEditState.pxPerSec = ideal;
-    $("seqNleZoom").value = ideal;
+    if ($("seqNleZoom")) $("seqNleZoom").value = ideal;
     renderNleTimeline();
   }
 
@@ -7062,8 +8244,17 @@ function bindEvents() {
     $("seqEditModal").classList.add("hidden");
   }
 
+  let seqEditLoading = false;
   async function openSeqEditModal() {
     if (!state.project) return showToast("プロジェクトが選択されていません");
+    if (seqEditLoading) return;
+    seqEditLoading = true;
+    const openBtn = $("btnOpenSeqEdit");
+    const prevBtnText = openBtn ? openBtn.textContent : "";
+    if (openBtn) {
+      openBtn.disabled = true;
+      openBtn.textContent = "⏳ 読込中...";
+    }
     try {
       const ov = await api(`/api/projects/${state.project.id}/sequence-edit`);
       seqEditState.overview = ov;
@@ -7080,15 +8271,47 @@ function bindEvents() {
       }
       seqEditState.inserts = (ov.inserts || []).map((x) => ({ ...x }));
       resetSeqPreviewPlayer();
-      setNleVolume(parseFloat($("seqNleVolume").value) || 1);
+      const volEl = $("seqNleVolume");
+      setNleVolume(volEl ? (parseFloat(volEl.value) || 1) : 1);
       $("seqEditModal").classList.remove("hidden");
       renderSeqEditLists();
       fitNleZoomToViewport();
       if (seqEditState.timeline.length > 0) {
         seekNleGlobal(0, { autoPlay: false });
       }
+      // Browser metadata self-healing: if ffprobe could not inspect an existing insert,
+      // let HTML5 <video> probe its duration/dimensions so it still appears on the timeline.
+      for (const ins of seqEditState.inserts) {
+        if (ins.exists && ins.video_url && !ins.duration_sec) {
+          const pv = document.createElement("video");
+          pv.preload = "metadata";
+          pv.src = ins.video_url;
+          pv.onloadedmetadata = () => {
+            let changed = false;
+            if (Number.isFinite(pv.duration) && pv.duration > 0) {
+              ins.duration_sec = Math.round(pv.duration * 100) / 100;
+              changed = true;
+            }
+            if (pv.videoWidth && pv.videoHeight) {
+              ins.width = pv.videoWidth;
+              ins.height = pv.videoHeight;
+              changed = true;
+            }
+            if (changed && !$("seqEditModal").classList.contains("hidden")) {
+              renderSeqEditLists();
+            }
+          };
+        }
+      }
     } catch (e) {
+      console.error("[SeqEdit] openSeqEditModal failed:", e);
       showToast(`カット編集の読込失敗: ${e.message}`, 5000);
+    } finally {
+      seqEditLoading = false;
+      if (openBtn) {
+        openBtn.disabled = false;
+        openBtn.textContent = prevBtnText;
+      }
     }
   }
 
@@ -7373,6 +8596,7 @@ function bindEvents() {
 
   async function runSequenceRender() {
     if (!state.project) return;
+    const targetProjectId = state.project.id;
     const start_cut = parseInt($("renderStartCut").value, 10) || 0;
     const end_cut = parseInt($("renderEndCut").value, 10) || 0;
     const name = $("renderName").value.trim();
@@ -7380,16 +8604,21 @@ function bindEvents() {
     stEl.textContent = "FFmpeg で連続レンダリング中...";
     $("btnRenderSeq").disabled = true;
     try {
-      const res = await api(`/api/projects/${state.project.id}/render-sequence`, {
+      const res = await api(`/api/projects/${targetProjectId}/render-sequence`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ start_cut, end_cut, name }),
       });
-      await loadProject(state.project.id, { preserveForm: true });
-      stEl.textContent = `完了: ${res.render.name} (${res.render.duration_sec}秒)`;
+      // A04: Only reload the view if the user is still viewing targetProjectId
+      if (state.project && state.project.id === targetProjectId) {
+        await loadProject(targetProjectId, { preserveForm: true });
+        stEl.textContent = `完了: ${res.render.name} (${res.render.duration_sec}秒)`;
+      }
       showToast("連続レンダリングが完了しました！");
     } catch (e) {
-      stEl.textContent = `エラー: ${e.message}`;
+      if (state.project && state.project.id === targetProjectId) {
+        stEl.textContent = `エラー: ${e.message}`;
+      }
       showToast(`レンダリング失敗: ${e.message}`, 5000);
     } finally {
       $("btnRenderSeq").disabled = false;

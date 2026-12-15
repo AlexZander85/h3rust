@@ -841,6 +841,7 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --cw-seq-steps <n>                Sequential carry steps before joint pyramid fusion (default: auto)
   --cw-prompt <text>                Repeatable per-window prompt for --context-windows (W0, W1, ...)
   --cw-prompt-file <path>           Repeatable per-window prompt file for --context-windows
+  --cw-config <path.json>           Per-window JSON config ([{{prompt, ref_images, ref_videos}}, ...])
   --dialogue-wav <path>             Dialogue WAV anchored at frame 0 (AddGuide CondAudio)
   --lock-audio-wav <path>           Lock target audio latent to WAV (EP07H3LockAudio: noise_mask=0, t_a=1.0)
   --ref-audio <path>                Repeatable standalone reference audio (up to 3)
@@ -1047,6 +1048,52 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
                 let txt = fs::read_to_string(&p)
                     .map_err(|e| format!("read --cw-prompt-file {}: {}", p, e))?;
                 req.cw_prompts.push(txt);
+            }
+            "--cw-config" => {
+                let p = next(&mut i, flag)?;
+                let txt = fs::read_to_string(&p)
+                    .map_err(|e| format!("read --cw-config {}: {}", p, e))?;
+                let jv = json::parse_json(&txt)
+                    .map_err(|e| format!("parse --cw-config {}: {}", p, e))?;
+                let arr = jv
+                    .as_array()
+                    .or_else(|| jv.get("windows").and_then(|w| w.as_array()))
+                    .ok_or_else(|| format!("--cw-config {} must be a JSON array or {{\"windows\":[...]}}", p))?;
+                req.cw_windows.clear();
+                for item in arr {
+                    let prompt = item
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty());
+                    let ref_images = item
+                        .get("ref_images")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let ref_videos = item
+                        .get("ref_videos")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    req.cw_windows.push(pipeline::CwWindowOverride {
+                        prompt,
+                        ref_images,
+                        ref_videos,
+                    });
+                }
             }
             "--dialogue-wav" => req.dialogue_wav = Some(next(&mut i, flag)?),
             "--lock-audio-wav" => req.lock_audio_wav = Some(next(&mut i, flag)?),
