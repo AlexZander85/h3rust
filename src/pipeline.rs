@@ -1107,7 +1107,13 @@ pub fn check_ref2va_visual_guard(
             .to_ascii_lowercase();
         n.contains("ref2v") && n.contains("turbo")
     });
-    let has_visual_ref = !req.ref_images.is_empty() || !req.ref_videos.is_empty();
+    let has_cw_visual_ref = req.context_windows
+        && req
+            .cw_windows
+            .iter()
+            .any(|w| !w.ref_images.is_empty() || !w.ref_videos.is_empty());
+    let has_visual_ref =
+        !req.ref_images.is_empty() || !req.ref_videos.is_empty() || has_cw_visual_ref;
     let has_visual_key = req.first_key.is_some()
         || req.last_key.is_some()
         || !req.guide_keys.is_empty()
@@ -1588,14 +1594,27 @@ fn prepare_cut_media(
                     .max((orig_w as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
                 let th = CANVAS_MULTIPLE
                     .max((orig_h as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
-                let key = (img_path.clone(), tw, th);
+                let (vae_w, vae_h) = if req.ref_image_scale > 0.0 && req.ref_image_scale < 0.999 {
+                    scale_previz_dims(tw, th, req.ref_image_scale)
+                } else {
+                    (tw, th)
+                };
+                let key = (img_path.clone(), tw, th, vae_w, vae_h);
                 let (latent, rgb) = if let Some(hit) = cache.ref_images.get(&key) {
                     hit.clone()
                 } else {
                     let (rgb, rw, rh) = load_image_rgb_f32(img_path, Some(tw), Some(th), false)?;
+                    let (vae_rgb_owned, vae_rw, vae_rh) = if (vae_w, vae_h) == (rw, rh) {
+                        (None, rw, rh)
+                    } else {
+                        let (vrgb, vrw, vrh) =
+                            load_image_rgb_f32(img_path, Some(vae_w), Some(vae_h), false)?;
+                        (Some(vrgb), vrw, vrh)
+                    };
+                    let vae_rgb: &[f32] = vae_rgb_owned.as_deref().unwrap_or(&rgb);
                     let lat = if let Some(vv) = vvae {
-                        let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
-                        assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                        let (z, zt, zh, zw) = vv.encode_video(ctx, vae_rgb, 1, vae_rh, vae_rw);
+                        assert_eq!((zt, zh, zw), (1, vae_rh / 16, vae_rw / 16));
                         z
                     } else {
                         Vec::new()
@@ -1613,8 +1632,8 @@ fn prepare_cut_media(
                 if !latent.is_empty() {
                     window_refs[wi].push(RefBlock::Image {
                         latent,
-                        lh: th / 16,
-                        lw: tw / 16,
+                        lh: vae_h / 16,
+                        lw: vae_w / 16,
                     });
                 }
             }
@@ -5662,5 +5681,24 @@ mod tests {
         assert!(validate_cut(&req).is_err());
         req.ref_rope_t_gap = 4.0;
         assert!(validate_cut(&req).is_ok());
+    }
+
+    #[test]
+    fn strict_ref_guard_accepts_per_window_cw_visual_refs() {
+        let mut models = ModelPaths::default();
+        models.dit_path = "minimax_h3_ref2va_pruned_w6a8.safetensors".to_string();
+
+        let mut req = CutRequest::default();
+        req.context_windows = true;
+        req.cw_windows = vec![CwWindowOverride {
+            prompt: Some("Window 0".to_string()),
+            ref_images: vec!["gosha.png".to_string()],
+            ref_videos: Vec::new(),
+        }];
+        assert!(check_ref2va_visual_guard(&models, &[], &req, true).is_ok());
+
+        // When context_windows is off, cw_windows are inactive and strict guard still blocks refs=0
+        req.context_windows = false;
+        assert!(check_ref2va_visual_guard(&models, &[], &req, true).is_err());
     }
 }
