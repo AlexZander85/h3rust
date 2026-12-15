@@ -19,19 +19,13 @@ pub struct VideoProbe {
     pub pix_fmt: String,
 }
 
-pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
-    let mut res = VideoProbe {
-        width: 1280,
-        height: 704,
-        fps: 24.0,
-        duration_sec: 5.0,
-        nb_frames: 120,
-        has_video: false,
-        has_audio: false,
-        video_codec: String::new(),
-        pix_fmt: String::new(),
-    };
-    let Ok(out) = Command::new(&cfg.ffprobe_exe)
+/// A13: Strict video probe that returns Err when ffprobe fails or no video stream exists
+/// (prevents silent dummy fallback / silent audio replacement during sequence rendering).
+pub fn probe_video_strict(cfg: &AppConfig, path: &Path) -> Result<VideoProbe, String> {
+    if !path.is_file() {
+        return Err(format!("動画ファイルが見つかりません: {}", path.display()));
+    }
+    let out = Command::new(&cfg.ffprobe_exe)
         .args([
             "-v",
             "error",
@@ -42,12 +36,26 @@ pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
         ])
         .arg(path)
         .output()
-    else {
-        return res;
-    };
+        .map_err(|e| format!("ffprobe 起動失敗 ({}): {}", cfg.ffprobe_exe.display(), e))?;
     if !out.status.success() {
-        return res;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ffprobe 解析失敗 ({}): {}",
+            path.display(),
+            stderr.trim()
+        ));
     }
+    let mut res = VideoProbe {
+        width: 0,
+        height: 0,
+        fps: 24.0,
+        duration_sec: 0.0,
+        nb_frames: 0,
+        has_video: false,
+        has_audio: false,
+        video_codec: String::new(),
+        pix_fmt: String::new(),
+    };
     let txt = String::from_utf8_lossy(&out.stdout);
     let mut cur_type = String::new();
     for line in txt.lines() {
@@ -105,7 +113,7 @@ pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
             }
             "duration" => {
                 if let Ok(d) = v.parse::<f64>() {
-                    if d > 0.0 {
+                    if d > 0.0 && d.is_finite() {
                         res.duration_sec = d;
                     }
                 }
@@ -113,13 +121,40 @@ pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
             _ => {}
         }
     }
-    if res.nb_frames == 0 || (res.nb_frames == 120 && res.duration_sec > 0.0) {
+    if !res.has_video || res.width == 0 || res.height == 0 {
+        return Err(format!(
+            "有効な映像ストリームが検出できません ({})",
+            path.display()
+        ));
+    }
+    if res.duration_sec <= 0.0 {
+        if res.nb_frames > 0 && res.fps > 0.0 {
+            res.duration_sec = res.nb_frames as f64 / res.fps;
+        } else {
+            return Err(format!("動画の尺を取得できません ({})", path.display()));
+        }
+    }
+    if res.nb_frames == 0 && res.fps > 0.0 && res.duration_sec > 0.0 {
         let est = (res.duration_sec * res.fps).round() as u64;
         if est > 0 {
             res.nb_frames = est;
         }
     }
-    res
+    Ok(res)
+}
+
+pub fn probe_video(cfg: &AppConfig, path: &Path) -> VideoProbe {
+    probe_video_strict(cfg, path).unwrap_or(VideoProbe {
+        width: 1280,
+        height: 704,
+        fps: 24.0,
+        duration_sec: 5.0,
+        nb_frames: 120,
+        has_video: false,
+        has_audio: false,
+        video_codec: String::new(),
+        pix_fmt: String::new(),
+    })
 }
 
 pub fn make_thumbnail(cfg: &AppConfig, src_video: &Path, dst_jpg: &Path) -> Result<(), String> {
@@ -361,6 +396,7 @@ pub fn extract_frame_png(
 pub struct RenderSequenceOptions {
     pub out_overrides: HashMap<String, f64>, // optional cut_id -> explicit trim_end_sec
     pub include_inserts: bool,
+    pub allow_unshot: bool,
     pub width_override: Option<usize>,
     pub height_override: Option<usize>,
     pub fps_override: Option<usize>,
@@ -371,6 +407,7 @@ impl Default for RenderSequenceOptions {
         Self {
             out_overrides: HashMap::new(),
             include_inserts: true,
+            allow_unshot: false,
             width_override: None,
             height_override: None,
             fps_override: None,
@@ -419,53 +456,107 @@ pub fn build_segment_video_filter(
     )
 }
 
+pub enum CutVideoResolve<'a> {
+    Found {
+        take: &'a crate::store::TakeRecord,
+        video_path: PathBuf,
+        preview_name: String,
+        source_kind: &'static str,
+        source_file: String,
+    },
+    Unselected,
+    MissingTake(String),
+    WrongCutTake {
+        take_id: String,
+        owner_cut_id: String,
+    },
+    MissingMasterFile {
+        take_id: String,
+        file_name: String,
+    },
+    MissingVideoFile {
+        take_id: String,
+    },
+}
+
+fn is_non_empty_file(p: &Path) -> bool {
+    fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Strictly resolve a cut's adopted take video (A01, A02, A03):
+/// - Requires explicit `cut.active_take_id` (no silent fallback to unselected takes).
+/// - Requires the take to belong to `cut.id` (`t.cut_id == cut.id`).
+/// - Refuses silent downgrade when `video_master` is recorded on the take but missing on disk.
+pub fn resolve_cut_video_for_sequence_strict<'a>(
+    proj: &'a ProjectData,
+    odir: &Path,
+    cut: &crate::store::CutRecord,
+) -> CutVideoResolve<'a> {
+    let Some(ref aid) = cut.active_take_id else {
+        return CutVideoResolve::Unselected;
+    };
+    let Some(take) = proj.takes.iter().find(|t| t.id == *aid && t.status == "done") else {
+        return CutVideoResolve::MissingTake(aid.clone());
+    };
+    if take.cut_id != cut.id {
+        return CutVideoResolve::WrongCutTake {
+            take_id: take.id.clone(),
+            owner_cut_id: take.cut_id.clone(),
+        };
+    }
+    if let Some(ref mp) = take.video_master {
+        let p = odir.join(mp);
+        if is_non_empty_file(&p) {
+            let pname = take
+                .video_preview
+                .as_ref()
+                .filter(|pp| is_non_empty_file(&odir.join(pp)))
+                .cloned()
+                .unwrap_or_else(|| mp.clone());
+            return CutVideoResolve::Found {
+                take,
+                video_path: p,
+                preview_name: pname,
+                source_kind: "master",
+                source_file: mp.clone(),
+            };
+        }
+        return CutVideoResolve::MissingMasterFile {
+            take_id: take.id.clone(),
+            file_name: mp.clone(),
+        };
+    }
+    if let Some(ref pp) = take.video_preview {
+        let p2 = odir.join(pp);
+        if is_non_empty_file(&p2) {
+            return CutVideoResolve::Found {
+                take,
+                video_path: p2,
+                preview_name: pp.clone(),
+                source_kind: "preview",
+                source_file: pp.clone(),
+            };
+        }
+    }
+    CutVideoResolve::MissingVideoFile {
+        take_id: take.id.clone(),
+    }
+}
+
 fn resolve_cut_video_for_sequence<'a>(
     proj: &'a ProjectData,
     odir: &Path,
     cut: &crate::store::CutRecord,
 ) -> Option<(&'a crate::store::TakeRecord, PathBuf, String)> {
-    let take = cut
-        .active_take_id
-        .as_ref()
-        .and_then(|aid| proj.takes.iter().find(|t| t.id == *aid && t.status == "done"))
-        .or_else(|| {
-            proj.takes
-                .iter()
-                .rev()
-                .find(|t| t.cut_id == cut.id && t.status == "done")
-        })?;
-    // For browser playback prefer preview (H.264), for ffmpeg master is fine when present.
-    let (vpath, preview_name) = if let Some(ref mp) = take.video_master {
-        let p = odir.join(mp);
-        if p.is_file() {
-            let pname = take
-                .video_preview
-                .as_ref()
-                .filter(|pp| odir.join(pp).is_file())
-                .cloned()
-                .unwrap_or_else(|| mp.clone());
-            (p, pname)
-        } else if let Some(ref pp) = take.video_preview {
-            let p2 = odir.join(pp);
-            if p2.is_file() {
-                (p2, pp.clone())
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    } else if let Some(ref pp) = take.video_preview {
-        let p2 = odir.join(pp);
-        if p2.is_file() {
-            (p2, pp.clone())
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    Some((take, vpath, preview_name))
+    match resolve_cut_video_for_sequence_strict(proj, odir, cut) {
+        CutVideoResolve::Found {
+            take,
+            video_path,
+            preview_name,
+            ..
+        } => Some((take, video_path, preview_name)),
+        _ => None,
+    }
 }
 
 /// Build overview JSON of cuts (with probed video duration + auto-trim hint) and external inserts for sequence editing.
@@ -490,7 +581,7 @@ pub fn build_sequence_edit_overview(
     let mut rows: Vec<CutProbeRow> = Vec::with_capacity(sorted_cuts.len());
     for cut in sorted_cuts {
         if let Some((take, vpath, preview_name)) = resolve_cut_video_for_sequence(proj, &odir, &cut) {
-            let probe = probe_video(cfg, &vpath);
+            let probe = probe_video_strict(cfg, &vpath)?;
             let link_source = take.link_source.clone().or_else(|| cut.link_source.clone());
             rows.push(CutProbeRow {
                 cut,
@@ -670,6 +761,7 @@ pub fn build_sequence_edit_overview(
 
 /// Render a seamless stitched video from cuts in `[start_cut..=end_cut]` plus configured external inserts.
 /// Honors persisted cut trims, fit_mode (`pad`/`crop`), project render size/FPS, and link auto-trim.
+#[allow(dead_code)]
 pub fn render_cut_sequence(
     cfg: &AppConfig,
     store: &ProjectStore,
@@ -678,6 +770,66 @@ pub fn render_cut_sequence(
     end_cut: i32,
     render_name: &str,
     opts: &RenderSequenceOptions,
+) -> Result<RenderRecord, String> {
+    render_cut_sequence_core(cfg, store, proj, start_cut, end_cut, render_name, opts, true)
+}
+
+/// A14: Execute sequence rendering WITHOUT holding the global ProjectStore mutex during
+/// ffprobe/ffmpeg so concurrent GPU jobs on other projects never block on sequence encoding.
+pub fn render_cut_sequence_unlocked(
+    cfg: &AppConfig,
+    store_lock: &std::sync::Arc<std::sync::Mutex<ProjectStore>>,
+    project_id: &str,
+    start_cut: i32,
+    end_cut: i32,
+    render_name: &str,
+    opts: &RenderSequenceOptions,
+) -> Result<RenderRecord, String> {
+    let (mut snapshot_proj, store_handle, rdir) = {
+        let st = store_lock.lock().unwrap();
+        let proj = st.load_project(project_id)?;
+        let rdir = st.renders_dir(&proj.id)?;
+        let store_handle = ProjectStore::new(&cfg.data_dir)?;
+        (proj, store_handle, rdir)
+    };
+    let rec = render_cut_sequence_core(
+        cfg,
+        &store_handle,
+        &mut snapshot_proj,
+        start_cut,
+        end_cut,
+        render_name,
+        opts,
+        false,
+    )?;
+    let out_mp4 = rdir.join(&rec.file_name);
+    let st = store_lock.lock().unwrap();
+    let mut latest_proj = match st.load_project(project_id) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&out_mp4);
+            return Err(e);
+        }
+    };
+    latest_proj.renders.push(rec.clone());
+    latest_proj.touch_project(now_unix_secs());
+    if let Err(e) = st.save_project(&latest_proj) {
+        let _ = fs::remove_file(&out_mp4);
+        return Err(e);
+    }
+    Ok(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cut_sequence_core(
+    cfg: &AppConfig,
+    store: &ProjectStore,
+    proj: &mut ProjectData,
+    start_cut: i32,
+    end_cut: i32,
+    render_name: &str,
+    opts: &RenderSequenceOptions,
+    persist_to_project: bool,
 ) -> Result<RenderRecord, String> {
     let (lo, hi) = if start_cut <= end_cut {
         (start_cut, end_cut)
@@ -701,6 +853,8 @@ pub fn render_cut_sequence(
         cut_number: i32,
         cut_name: String,
         take_id: String,
+        source_kind: &'static str,
+        source_file: String,
         video_path: PathBuf,
         probe: VideoProbe,
         trim_start_sec: Option<f64>,
@@ -711,10 +865,53 @@ pub fn render_cut_sequence(
 
     let mut cut_segs: Vec<CutSegInfo> = Vec::new();
     for cut in selected_cuts {
-        let Some((take, vpath, _)) = resolve_cut_video_for_sequence(proj, &odir, &cut) else {
-            continue;
-        };
-        let probe = probe_video(cfg, &vpath);
+        let (take, vpath, source_kind, source_file) =
+            match resolve_cut_video_for_sequence_strict(proj, &odir, &cut) {
+                CutVideoResolve::Found {
+                    take,
+                    video_path,
+                    source_kind,
+                    source_file,
+                    ..
+                } => (take, video_path, source_kind, source_file),
+                CutVideoResolve::Unselected => {
+                    if opts.allow_unshot {
+                        continue;
+                    }
+                    return Err(format!(
+                        "Cut #{} ({}) は採用チェック ON ですが採用動画が未選択です。採用動画を選択するか、このカットの採用チェックを外してください。",
+                        cut.number, cut.name
+                    ));
+                }
+                CutVideoResolve::MissingTake(aid) => {
+                    return Err(format!(
+                        "Cut #{} ({}) の採用テイク '{}' が見つかりません（完了済みテイクではありません）。",
+                        cut.number, cut.name, aid
+                    ));
+                }
+                CutVideoResolve::WrongCutTake {
+                    take_id,
+                    owner_cut_id,
+                } => {
+                    return Err(format!(
+                        "Cut #{} ({}) の採用テイク '{}' は別カット (cut_id={}) に属しているため連結できません。",
+                        cut.number, cut.name, take_id, owner_cut_id
+                    ));
+                }
+                CutVideoResolve::MissingMasterFile { take_id, file_name } => {
+                    return Err(format!(
+                        "Cut #{} ({}) の採用テイク '{}' の原本動画ファイル '{}' が欠損しています（プレビューへの無断降格を防止しました）。",
+                        cut.number, cut.name, take_id, file_name
+                    ));
+                }
+                CutVideoResolve::MissingVideoFile { take_id } => {
+                    return Err(format!(
+                        "Cut #{} ({}) の採用テイク '{}' の動画ファイルがディスク上に見つかりません。",
+                        cut.number, cut.name, take_id
+                    ));
+                }
+            };
+        let probe = probe_video_strict(cfg, &vpath)?;
         let link_source = take.link_source.clone().or_else(|| cut.link_source.clone());
         let saved_edit = proj.sequence_edit.cut_edits.get(&cut.id);
         let trim_start_sec = saved_edit.and_then(|e| e.trim_start_sec);
@@ -731,6 +928,8 @@ pub fn render_cut_sequence(
             cut_number: cut.number,
             cut_name: cut.name.clone(),
             take_id: take.id.clone(),
+            source_kind,
+            source_file,
             video_path: vpath,
             probe,
             trim_start_sec,
@@ -761,6 +960,8 @@ pub fn render_cut_sequence(
             cut_number: i32,
             cut_name: String,
             take_id: String,
+            source_kind: &'static str,
+            source_file: String,
         },
         Insert {
             insert_id: String,
@@ -789,7 +990,7 @@ pub fn render_cut_sequence(
                 ins.asset_id
             ));
         }
-        let probe = probe_video(cfg, &apath);
+        let probe = probe_video_strict(cfg, &apath)?;
         let disp_name = if ins.name.trim().is_empty() {
             ameta.orig_name.clone()
         } else {
@@ -835,8 +1036,6 @@ pub fn render_cut_sequence(
     }
 
     // 2. Cuts interleaved with after_cut inserts
-    let existing_cut_ids: std::collections::HashSet<&str> =
-        proj.cuts.iter().map(|c| c.id.as_str()).collect();
     for cseg in cut_segs {
         let cid = cseg.cut_id.clone();
         let cnum = cseg.cut_number;
@@ -851,6 +1050,8 @@ pub fn render_cut_sequence(
                 cut_number: cseg.cut_number,
                 cut_name: cseg.cut_name,
                 take_id: cseg.take_id,
+                source_kind: cseg.source_kind,
+                source_file: cseg.source_file,
             },
             label,
             video_path: cseg.video_path,
@@ -860,16 +1061,16 @@ pub fn render_cut_sequence(
             fit_mode: cseg.fit_mode,
         });
 
+        // A02: When after_cut_id is set, match strictly by cut_id (never fall back to a
+        // recreated cut sharing the deleted cut's number).
         let mut afters: Vec<_> = enabled_inserts
             .iter()
             .filter(|(_, ins)| {
                 if ins.position != "after_cut" {
                     return false;
                 }
-                if let Some(ref acid) = ins.after_cut_id {
-                    if existing_cut_ids.contains(acid.as_str()) {
-                        return acid == &cid;
-                    }
+                if let Some(ref acid) = ins.after_cut_id.as_deref().filter(|s| !s.is_empty()) {
+                    return *acid == cid.as_str();
                 }
                 ins.after_cut_number == Some(cnum)
             })
@@ -920,6 +1121,7 @@ pub fn render_cut_sequence(
     let file_name = format!("{}.mp4", render_id);
     let rdir = store.renders_dir(&proj.id)?;
     fs::create_dir_all(&rdir).map_err(|e| format!("mkdir renders: {}", e))?;
+    let tmp_mp4 = rdir.join(format!("{}.tmp.mp4", render_id));
     let out_mp4 = rdir.join(&file_name);
 
     let mut cmd = Command::new(&cfg.ffmpeg_exe);
@@ -930,7 +1132,6 @@ pub fn render_cut_sequence(
 
     let mut filters = Vec::new();
     let mut concat_inputs = String::new();
-    let mut total_dur = 0.0f64;
     let mut seg_json_arr = Vec::new();
 
     for (idx, seg) in timeline.iter().enumerate() {
@@ -954,7 +1155,6 @@ pub fn render_cut_sequence(
             || end < src_dur - 0.001
             || seg.trim_start_sec.is_some()
             || seg.trim_end_sec.is_some();
-        total_dur += use_dur;
 
         filters.push(build_segment_video_filter(
             idx,
@@ -994,12 +1194,16 @@ pub fn render_cut_sequence(
                 cut_number,
                 cut_name,
                 take_id,
+                source_kind,
+                source_file,
             } => {
                 sm.insert("kind".into(), JsonValue::Str("cut".into()));
                 sm.insert("cut_id".into(), JsonValue::Str(cut_id.clone()));
                 sm.insert("cut_number".into(), JsonValue::Number(*cut_number as f64));
                 sm.insert("cut_name".into(), JsonValue::Str(cut_name.clone()));
                 sm.insert("take_id".into(), JsonValue::Str(take_id.clone()));
+                sm.insert("source_kind".into(), JsonValue::Str((*source_kind).into()));
+                sm.insert("source_file".into(), JsonValue::Str(source_file.clone()));
             }
             TimelineSegKind::Insert {
                 insert_id,
@@ -1068,18 +1272,31 @@ pub fn render_cut_sequence(
             "-movflags",
             "+faststart",
         ])
-        .arg(&out_mp4)
+        .arg(&tmp_mp4)
         .output()
-        .map_err(|e| format!("ffmpeg concat 起動失敗: {}", e))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_mp4);
+            format!("ffmpeg concat 起動失敗: {}", e)
+        })?;
 
-    if !out.status.success() || !out_mp4.is_file() {
+    if !out.status.success() || !is_non_empty_file(&tmp_mp4) {
+        let _ = fs::remove_file(&tmp_mp4);
         return Err(format!(
             "連続レンダリング失敗: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    if let Err(e) = fs::rename(&tmp_mp4, &out_mp4) {
+        let _ = fs::remove_file(&tmp_mp4);
+        return Err(format!("レンダリング結果の確定移動に失敗: {}", e));
+    }
 
-    let final_probe = probe_video(cfg, &out_mp4);
+    // A13: Use strictly probed actual output duration (never mask truncated renders via .max(total_dur))
+    let final_probe = probe_video_strict(cfg, &out_mp4).map_err(|e| {
+        let _ = fs::remove_file(&out_mp4);
+        format!("出力動画の検証失敗: {}", e)
+    })?;
+    let now_ren = now_unix_secs();
     let rec = RenderRecord {
         id: render_id,
         name: if render_name.trim().is_empty() {
@@ -1087,17 +1304,24 @@ pub fn render_cut_sequence(
         } else {
             render_name.trim().to_string()
         },
-        created_at: now_unix_secs(),
+        created_at: now_ren,
         start_cut: lo,
         end_cut: hi,
         file_name,
-        duration_sec: (final_probe.duration_sec.max(total_dur) * 100.0).round() / 100.0,
+        duration_sec: (final_probe.duration_sec * 100.0).round() / 100.0,
         width: Some(target_w),
         height: Some(target_h),
         fps: Some(target_fps),
         segments: JsonValue::Array(seg_json_arr),
     };
-    proj.renders.push(rec.clone());
-    store.save_project(proj)?;
+    if persist_to_project {
+        proj.renders.push(rec.clone());
+        proj.touch_project(now_ren);
+        if let Err(e) = store.save_project(proj) {
+            proj.renders.pop();
+            let _ = fs::remove_file(&out_mp4);
+            return Err(e);
+        }
+    }
     Ok(rec)
 }

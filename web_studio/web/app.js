@@ -2,6 +2,7 @@ const state = {
   system: null,
   projects: [],
   project: null,
+  projectLoadSeq: 0,
   selectedCutId: null,
   selectedTakeId: null,
   durationMode: "frames",
@@ -71,7 +72,10 @@ async function api(path, opts = {}) {
     data = { error: txt };
   }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -288,7 +292,7 @@ function renderCenterCorrectedPanel() {
   const cut = getSelectedCutRecord();
   const takes = (state.project && state.project.takes) || [];
   const cutTakes = cut
-    ? takes.filter((x) => (x.cut_id === cut.id || x.cut_number === cut.number) && x.status === "done" && (x.video_preview || x.video_master)).reverse()
+    ? takes.filter((x) => x.cut_id === cut.id && x.status === "done" && (x.video_preview || x.video_master)).reverse()
     : [];
   const upTakes = cutTakes.filter((x) => isUploadedTake(x));
   const genTakes = cutTakes.filter((x) => !isUploadedTake(x));
@@ -1225,6 +1229,24 @@ function currentEnhanceSourceKey() {
   ]);
 }
 
+function enhanceSourceKeyFromTake(t) {
+  if (!t) return "";
+  const a = t.assets || {};
+  return JSON.stringify([
+    (t.prompt || "").trim(),
+    (t.negative_prompt || "").trim(),
+    t.enhance_style || "h3_enhance",
+    (t.system_prompt || "").trim(),
+    a.first_key || "",
+    a.last_key || "",
+    a.keys || [],
+    a.ref_images || [],
+    a.ref_videos || [],
+    a.audio || "",
+    t.audio_mode || "auto",
+  ]);
+}
+
 function markEnhancedStale() {
   if (state.enhancedSourceKey && state.enhancedSourceKey !== currentEnhanceSourceKey()) {
     $("enhancedMetaBadge").textContent = "元の入力・参照を変更（生成時に再強化）";
@@ -1361,8 +1383,12 @@ async function loadProjects(selectId = null, opts = {}) {
 }
 
 async function loadProject(projectId, opts = {}) {
+  const reqSeq = ++state.projectLoadSeq;
   const isSameProject = state.project && state.project.id === projectId;
-  state.project = await api(`/api/projects/${projectId}`);
+  const fetched = await api(`/api/projects/${projectId}`);
+  // A04: Discard stale responses if another project load started while awaiting
+  if (reqSeq !== state.projectLoadSeq) return;
+  state.project = fetched;
   const cuts = state.project.cuts || [];
 
   renderCuts();
@@ -1370,7 +1396,9 @@ async function loadProject(projectId, opts = {}) {
   renderHistoryFilter();
   renderHistory();
   renderCenterCorrectedPanel();
-  updateRenderRangeDefaults();
+  if (!(opts.preserveForm && isSameProject)) {
+    updateRenderRangeDefaults();
+  }
   renderQueueUI();
 
   if (opts.preserveForm && isSameProject) {
@@ -1836,8 +1864,14 @@ function applyCutSettingsToForm(rawSettings, cutMeta = null) {
     const enN = (s.enhanced_negative_prompt || "").trim();
     if (enP || enN) {
       setEnhancedDisplay(enP, enN, t("enhanced_badge_done"));
-      state.enhancedSourceKey = s.enhanced_source_key || currentEnhanceSourceKey();
-      markEnhancedStale();
+      // A11: Never fabricate a matching key when enhanced_source_key is missing (treat as stale until verified)
+      state.enhancedSourceKey = s.enhanced_source_key || null;
+      if (!state.enhancedSourceKey) {
+        $("enhancedMetaBadge").textContent = "元の入力・参照を確認（生成時に再強化）";
+        $("enhancedMetaBadge").className = "badge badge-warn";
+      } else {
+        markEnhancedStale();
+      }
     } else {
       setEnhancedDisplay("", "", "");
       state.enhancedSourceKey = null;
@@ -1888,6 +1922,7 @@ function flushSaveCutSettings(opts = {}) {
   if (!opts.force && !state.formDirty) {
     return Promise.resolve();
   }
+  const targetProjectId = state.project.id;
   const cut = (state.project.cuts || []).find((c) => c.id === state.selectedCutId);
   if (!cut) return Promise.resolve();
   state.formDirty = false;
@@ -1902,7 +1937,11 @@ function flushSaveCutSettings(opts = {}) {
     link_source: cut.link_source,
     settings: snap,
   };
-  const url = `/api/projects/${state.project.id}/cuts/${cut.id}`;
+  // A10: Send optimistic concurrency expected_revision so Web autosave cannot silently clobber MCP edits
+  if (typeof cut.revision === "number" && cut.revision > 0) {
+    bodyObj.expected_revision = cut.revision;
+  }
+  const url = `/api/projects/${targetProjectId}/cuts/${cut.id}`;
   if (opts.keepalive) {
     try {
       fetch(url, {
@@ -1918,7 +1957,26 @@ function flushSaveCutSettings(opts = {}) {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(bodyObj),
-  }).catch(() => {});
+  })
+    .then((saved) => {
+      if (saved && typeof saved.revision === "number") {
+        cut.revision = saved.revision;
+      }
+      if (saved && typeof saved.updated_at === "number") {
+        cut.updated_at = saved.updated_at;
+      }
+    })
+    .catch((err) => {
+      if (err && err.status === 409) {
+        showToast("他クライアント（MCP等）でカットが更新されたため最新状態を再読込します", 5000);
+        if (state.project && state.project.id === targetProjectId) {
+          loadProject(targetProjectId);
+        }
+      } else {
+        state.formDirty = true;
+        showToast(`カット設定の自動保存に失敗しました: ${(err && err.message) || "通信エラー"}`, 4500);
+      }
+    });
 }
 
 async function ensureSelectedCutRecord() {
@@ -1956,25 +2014,18 @@ async function ensureSelectedCutRecord() {
 }
 
 function resolveCutSelectedTake(cut) {
-  if (!state.project || !cut) return null;
+  if (!state.project || !cut || !cut.active_take_id) return null;
   const takes = state.project.takes || [];
-  if (cut.active_take_id) {
-    const act = takes.find(
-      (t) => t.id === cut.active_take_id && t.status === "done" && (t.video_preview || t.video_master)
-    );
-    if (act) return act;
-  }
-  for (let i = takes.length - 1; i >= 0; i--) {
-    const t = takes[i];
-    if (
-      (t.cut_id === cut.id || t.cut_number === cut.number) &&
-      t.status === "done" &&
-      (t.video_preview || t.video_master)
-    ) {
-      return t;
-    }
-  }
-  return null;
+  // A01 + A02: Honor explicit active_take_id strictly belonging to cut.id (no unselected or cut_number fallback)
+  return (
+    takes.find(
+      (t) =>
+        t.id === cut.active_take_id &&
+        t.cut_id === cut.id &&
+        t.status === "done" &&
+        (t.video_preview || t.video_master)
+    ) || null
+  );
 }
 
 function clearPreviewPlayer() {
@@ -2222,7 +2273,7 @@ function renderHistoryCorrectedStatus() {
     return;
   }
   const upTakes = (state.project.takes || []).filter(
-    (t) => (t.cut_id === cut.id || t.cut_number === cut.number) && isUploadedTake(t) && t.status === "done"
+    (t) => t.cut_id === cut.id && isUploadedTake(t) && t.status === "done"
   );
   const activeTake = resolveCutSelectedTake(cut);
   const isUploadedAdopted = isUploadedTake(activeTake);
@@ -3324,6 +3375,11 @@ function collectRequestPayload() {
       $("enhancedNegPromptText").value.trim()
         ? $("enhancedNegPromptText").value.trim()
         : null,
+    enhanced_source_key:
+      $("autoEnhanceCheck").checked &&
+      state.enhancedSourceKey === currentEnhanceSourceKey()
+        ? state.enhancedSourceKey
+        : null,
     param_mode: state.paramMode,
     priority: priorityEl ? priorityEl.value : "speed",
     audio_mode: $("audioModeSelect").value || "auto",
@@ -3488,17 +3544,22 @@ function formatElapsedSec(sec, opts = {}) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-function getPrimaryRunningJob() {
+function getSelectedGpuRunningJob() {
   const q = state.queue || {};
   const lanes = Array.isArray(q.lanes) ? q.lanes : [];
+  const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
+  const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
+  return (selLane && selLane.running) || null;
+}
+
+function getPrimaryRunningJob() {
+  const q = state.queue || {};
   const runningJobs = Array.isArray(q.running_jobs)
     ? q.running_jobs
     : q.running
       ? [q.running]
       : [];
-  const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
-  const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
-  return (selLane && selLane.running) || runningJobs[0] || null;
+  return getSelectedGpuRunningJob() || runningJobs[0] || null;
 }
 
 function updateQueueElapsedDisplays() {
@@ -3569,10 +3630,8 @@ function renderQueueUI() {
 
   const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
   const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
-  const primaryRunning =
-    (selLane && selLane.running) ||
-    runningJobs[0] ||
-    null;
+  const selRunning = (selLane && selLane.running) || null;
+  const primaryRunning = selRunning || runningJobs[0] || null;
 
   syncQueueElapsedTicker(runningJobs.length > 0);
 
@@ -3592,7 +3651,12 @@ function renderQueueUI() {
       bar.classList.add("active");
       dot.className = "queue-dot running";
       const gpuTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)}] `;
-      const multiPrefix = runningCount > 1 ? `(${runningCount} GPU 並列) ` : "";
+      const multiPrefix =
+        runningCount > 1
+          ? `(${runningCount} GPU 並列) `
+          : !selRunning
+            ? "(他GPU稼働中) "
+            : "";
       const projName = resolveJobProjectName(primaryRunning);
       const projPrefix = isOtherProjectJob(primaryRunning) && projName ? `[${shortProjName(projName)}] ` : "";
       const cutLabel = `#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}`;
@@ -3602,8 +3666,14 @@ function renderQueueUI() {
       pctEl.classList.remove("hidden");
       miniTrack.classList.remove("hidden");
       miniFill.style.width = `${primaryRunning.progress_pct || 0}%`;
-      btnCancelCur.classList.remove("hidden");
-      btnCancelCur.dataset.targetJobId = primaryRunning.job_id;
+      // A05: Only arm the top-bar direct cancel button when the CURRENTLY SELECTED GPU is running
+      if (selRunning) {
+        btnCancelCur.classList.remove("hidden");
+        btnCancelCur.dataset.targetJobId = selRunning.job_id;
+      } else {
+        btnCancelCur.classList.add("hidden");
+        btnCancelCur.dataset.targetJobId = "";
+      }
     } else if (queued.length > 0) {
       bar.classList.add("active");
       dot.className = "queue-dot running";
@@ -3651,19 +3721,19 @@ function renderQueueUI() {
 
   updateWorkerResidencyUI(q.worker, q.workers);
 
-  // Update center live job panel for the selected GPU's running job (or first running job)
-  if (primaryRunning) {
-    state.activeJobId = primaryRunning.job_id;
+  // A05: Center live job panel & cancel button target ONLY the selected GPU's running job
+  if (selRunning) {
+    state.activeJobId = selRunning.job_id;
     $("jobPanel").classList.remove("hidden");
     $("btnCancelJob").classList.remove("hidden");
-    const pName = resolveJobProjectName(primaryRunning);
-    const pPart = isOtherProjectJob(primaryRunning) && pName ? `${shortProjName(pName)} · ` : "";
-    const cutTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)} · ${pPart}#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}] `;
-    $("jobPhase").textContent = cutTag + (primaryRunning.phase || t("job_running"));
-    $("jobElapsed").textContent = formatElapsedSec(getLiveElapsedSec(primaryRunning));
-    $("jobProgressBar").style.width = `${primaryRunning.progress_pct || 0}%`;
+    const pName = resolveJobProjectName(selRunning);
+    const pPart = isOtherProjectJob(selRunning) && pName ? `${shortProjName(pName)} · ` : "";
+    const cutTag = `[PCI ${normalizeGpuKey(selRunning.gpu_pci_bus)} · ${pPart}#${selRunning.cut_number} ${selRunning.cut_name || "Cut " + selRunning.cut_number}] `;
+    $("jobPhase").textContent = cutTag + (selRunning.phase || t("job_running"));
+    $("jobElapsed").textContent = formatElapsedSec(getLiveElapsedSec(selRunning));
+    $("jobProgressBar").style.width = `${selRunning.progress_pct || 0}%`;
     const logEl = $("jobLogs");
-    const nextLogs = (primaryRunning.logs || []).join("\n");
+    const nextLogs = (selRunning.logs || []).join("\n");
     if (logEl.textContent !== nextLogs) {
       logEl.textContent = nextLogs;
       logEl.scrollTop = logEl.scrollHeight;
@@ -3671,9 +3741,7 @@ function renderQueueUI() {
   } else {
     state.activeJobId = null;
     $("btnCancelJob").classList.add("hidden");
-    const lastFin =
-      (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey) ||
-      (q.recent || [])[0];
+    const lastFin = (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey);
     if (lastFin && !$("jobPanel").classList.contains("hidden")) {
       const pName = resolveJobProjectName(lastFin);
       const pPart = isOtherProjectJob(lastFin) && pName ? `${shortProjName(pName)} · ` : "";
@@ -3913,10 +3981,21 @@ async function applyQueueSnapshot(q, opts = {}) {
   }
 
   const recentMap = new Map((q.recent || []).map((r) => [r.job_id, r]));
+  const finishedObjs = finishedIds.map((jid) => recentMap.get(jid) || prevTracked.get(jid)).filter(Boolean);
+  const curProjAffected = !!(
+    state.project && finishedObjs.some((fin) => fin.project_id === state.project.id)
+  );
   let refreshedProj = false;
-  if (state.project) {
+  // A04: Only reload the currently displayed project when a finished job belongs to it
+  if (curProjAffected && state.project) {
     await loadProjects(state.project.id, { preserveForm: true });
     refreshedProj = true;
+  } else {
+    try {
+      const data = await api("/api/projects");
+      state.projects = data.projects || [];
+      renderProjectOptions();
+    } catch {}
   }
   try {
     const g = await api("/api/gpus");
@@ -3939,9 +4018,10 @@ async function applyQueueSnapshot(q, opts = {}) {
         const take = state.project.takes.find((x) => x.id === fin.take_id);
         if (take && (!state.selectedCutId || state.selectedCutId === take.cut_id)) {
           playTake(take);
+          // A11: Verify full source key (prompt + ref images + videos + style + audio), not just prompt text
           if (
             (take.enhanced_prompt || take.enhanced_negative_prompt) &&
-            (take.prompt || "").trim() === $("promptText").value.trim()
+            enhanceSourceKeyFromTake(take) === currentEnhanceSourceKey()
           ) {
             setEnhancedDisplay(take.enhanced_prompt, take.enhanced_negative_prompt, "自動強化済");
             state.enhancedSourceKey = currentEnhanceSourceKey();
@@ -3980,11 +4060,26 @@ async function cancelJobById(jobId) {
 }
 
 async function clearWaitingQueue(gpuPciBus = null) {
+  if (!gpuPciBus) {
+    const waiting = (state.queue && state.queue.queued) || [];
+    const hasOtherProj = waiting.some((j) => isOtherProjectJob(j));
+    const gpus = new Set(waiting.map((j) => normalizeGpuKey(j.gpu_pci_bus)));
+    if (hasOtherProj || gpus.size > 1) {
+      const ok = await showConfirmDialog({
+        title: "全GPUの待機キュー一括キャンセル",
+        message: `待機中ジョブ ${waiting.length} 件（${gpus.size} GPU${hasOtherProj ? "・他プロジェクト含む" : ""}）をすべてキャンセルしますか？`,
+        detail: "特定のGPUだけ解除する場合は、各GPU横の「待機解除」ボタンを使用してください。",
+        confirmText: "すべてキャンセル",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+  }
   try {
     const res = await api("/api/queue/clear", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(gpuPciBus ? { gpu_pci_bus: gpuPciBus } : {}),
+      body: JSON.stringify(gpuPciBus ? { gpu_pci_bus: gpuPciBus } : { all: true }),
     });
     if (res.queue) {
       await applyQueueSnapshot(res.queue, { skipCompletionEvents: true });
@@ -4051,39 +4146,22 @@ function findAdjacentCutTake(direction) {
   const cuts = state.project.cuts || [];
 
   const doneTakeForCut = (cut) => {
-    if (cut.active_take_id) {
-      const act = takes.find(
-        (t) => t.id === cut.active_take_id && t.status === "done" && (t.video_master || t.video_preview)
-      );
-      if (act) return act;
-    }
-    for (let i = takes.length - 1; i >= 0; i--) {
-      const t = takes[i];
-      if (
-        (t.cut_id === cut.id || t.cut_number === cut.number) &&
-        t.status === "done" &&
-        (t.video_master || t.video_preview)
-      ) {
-        return t;
-      }
-    }
-    return null;
+    if (!cut.active_take_id) return null;
+    return (
+      takes.find(
+        (t) =>
+          t.id === cut.active_take_id &&
+          t.cut_id === cut.id &&
+          t.status === "done" &&
+          (t.video_master || t.video_preview)
+      ) || null
+    );
   };
 
   const byNum = new Map();
   for (const c of cuts) {
     const t = doneTakeForCut(c);
     if (t) byNum.set(c.number, { cut: c, take: t });
-  }
-  // Fallback: also include done takes whose cut entry was removed from the cut list
-  for (let i = takes.length - 1; i >= 0; i--) {
-    const t = takes[i];
-    if (t.status === "done" && (t.video_master || t.video_preview) && !byNum.has(t.cut_number)) {
-      byNum.set(t.cut_number, {
-        cut: { id: t.cut_id, number: t.cut_number, name: t.cut_name || `Cut ${t.cut_number}` },
-        take: t,
-      });
-    }
   }
   const candidates = [...byNum.values()].sort((a, b) => a.cut.number - b.cut.number);
 
@@ -4524,8 +4602,6 @@ function bindEvents() {
     const targetId = e.currentTarget.dataset.targetJobId;
     if (targetId) {
       cancelJobById(targetId);
-    } else if (state.queue && state.queue.running) {
-      cancelJobById(state.queue.running.job_id);
     }
   });
   $("btnQueueClearWaiting").addEventListener("click", (e) => {
@@ -6381,6 +6457,7 @@ function bindEvents() {
   async function uploadCorrectedTakeVideo(file) {
     if (!state.project || !file) return;
     await ensureSelectedCutRecord();
+    const targetProjectId = state.project.id;
     const cutId = state.selectedCutId || "";
     const autoAdopt = $("uploadTakeAutoAdopt") ? $("uploadTakeAutoAdopt").checked : true;
     showToast(`「${file.name}」をアップロード＆プレビュー変換中...`, 15000);
@@ -6388,7 +6465,7 @@ function bindEvents() {
       const qs = new URLSearchParams();
       if (cutId) qs.set("cut_id", cutId);
       qs.set("adopt", autoAdopt ? "true" : "false");
-      const res = await api(`/api/projects/${state.project.id}/takes/upload?${qs.toString()}`, {
+      const res = await api(`/api/projects/${targetProjectId}/takes/upload?${qs.toString()}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/octet-stream",
@@ -6396,16 +6473,19 @@ function bindEvents() {
         },
         body: file,
       });
-      await loadProject(state.project.id, { preserveForm: true });
-      if (res && res.take) {
-        const freshTake = (state.project.takes || []).find((x) => x.id === res.take.id) || res.take;
-        if (freshTake) {
-          state.centerCorrectedTakeId = freshTake.id;
-          playCenterCorrectedTake(freshTake);
-          playTake(freshTake);
+      // A04: Only refresh/preview in the active view if the user is still on the same project
+      if (state.project && state.project.id === targetProjectId) {
+        await loadProject(targetProjectId, { preserveForm: true });
+        if (res && res.take) {
+          const freshTake = (state.project.takes || []).find((x) => x.id === res.take.id) || res.take;
+          if (freshTake) {
+            state.centerCorrectedTakeId = freshTake.id;
+            playCenterCorrectedTake(freshTake);
+            playTake(freshTake);
+          }
         }
+        renderCenterCorrectedPanel();
       }
-      renderCenterCorrectedPanel();
       showToast(
         autoAdopt
           ? `補正動画「${file.name}」を登録し、採用動画に設定しました`
@@ -8457,6 +8537,7 @@ function bindEvents() {
 
   async function runSequenceRender() {
     if (!state.project) return;
+    const targetProjectId = state.project.id;
     const start_cut = parseInt($("renderStartCut").value, 10) || 0;
     const end_cut = parseInt($("renderEndCut").value, 10) || 0;
     const name = $("renderName").value.trim();
@@ -8464,16 +8545,21 @@ function bindEvents() {
     stEl.textContent = "FFmpeg で連続レンダリング中...";
     $("btnRenderSeq").disabled = true;
     try {
-      const res = await api(`/api/projects/${state.project.id}/render-sequence`, {
+      const res = await api(`/api/projects/${targetProjectId}/render-sequence`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ start_cut, end_cut, name }),
       });
-      await loadProject(state.project.id, { preserveForm: true });
-      stEl.textContent = `完了: ${res.render.name} (${res.render.duration_sec}秒)`;
+      // A04: Only reload the view if the user is still viewing targetProjectId
+      if (state.project && state.project.id === targetProjectId) {
+        await loadProject(targetProjectId, { preserveForm: true });
+        stEl.textContent = `完了: ${res.render.name} (${res.render.duration_sec}秒)`;
+      }
       showToast("連続レンダリングが完了しました！");
     } catch (e) {
-      stEl.textContent = `エラー: ${e.message}`;
+      if (state.project && state.project.id === targetProjectId) {
+        stEl.textContent = `エラー: ${e.message}`;
+      }
       showToast(`レンダリング失敗: ${e.message}`, 5000);
     } finally {
       $("btnRenderSeq").disabled = false;

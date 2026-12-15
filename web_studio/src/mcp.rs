@@ -670,6 +670,18 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
 // Resolution helpers (active project, cut, GPU, settings)
 // ---------------------------------------------------------------------------
 
+/// A12: Mutating/destructive/generation MCP tools require explicit `project_id` so omitting it
+/// can never silently act on another project via shared default session or recency fallback.
+fn require_project_id(args: &JsonValue) -> Result<String, String> {
+    args.get_str("project_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| {
+            "project_id is required for mutating/generation operations (pass explicit project_id from list_projects)".to_string()
+        })
+}
+
 fn resolve_project_id(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Result<String, String> {
     if let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) {
         return Ok(pid.trim().to_string());
@@ -1033,13 +1045,14 @@ fn resolve_active_gpu(state: &AppState, sess: &McpSession, explicit: Option<&str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(normalize_gpu_key)
-        .or_else(|| sess.selected_gpu_pci_bus.clone())
+        .filter(|k| k != "auto")
         .or_else(|| {
-            gpus.iter()
-                .find(|g| g.free_gib >= 14.0 && (g.util_pct == Some(0) || g.util_pct.is_none()))
-                .or_else(|| gpus.first())
-                .map(|g| normalize_gpu_key(&g.pci_bus))
+            sess.selected_gpu_pci_bus
+                .clone()
+                .map(|k| normalize_gpu_key(&k))
+                .filter(|k| k != "auto")
         })
+        .or_else(|| state.jobs.resolve_best_local_gpu(&gpus))
         .unwrap_or_default();
     let name = gpus
         .iter()
@@ -1883,6 +1896,11 @@ fn tool_delete_project(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
     let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) else {
         return tool_err("project_id is required");
     };
+    if state.jobs.has_active_jobs_for_project(pid) {
+        return tool_err(
+            "Cannot delete project while jobs are running or queued for it. Cancel active jobs first.",
+        );
+    }
     let st = state.store.lock().unwrap();
     if let Err(e) = st.delete_project(pid) {
         return tool_err(e);
@@ -2065,7 +2083,7 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
 }
 
 fn tool_create_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -2164,7 +2182,7 @@ fn tool_select_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
 }
 
 fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -2479,6 +2497,9 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         changed_keys.push("default_fps");
     }
     if !changed_keys.is_empty() {
+        if let Err(e) = require_project_id(args) {
+            return tool_err(e);
+        }
         proj.touch_project(now_unix_secs());
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
@@ -2977,6 +2998,9 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
             }
             proj.cuts.sort_by_key(|c| c.number);
         }
+        if let Err(e) = require_project_id(args) {
+            return tool_err(e);
+        }
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
@@ -3059,6 +3083,9 @@ fn tool_asset_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> J
     let neg_out = meta.negative_prompt.clone();
     let aid_out = meta.id.clone();
     if updated {
+        if let Err(e) = require_project_id(args) {
+            return tool_err(e);
+        }
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
@@ -3071,7 +3098,7 @@ fn tool_asset_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> J
 }
 
 fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -3151,7 +3178,7 @@ fn tool_list_presets(state: &AppState) -> JsonValue {
 }
 
 fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -3558,7 +3585,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         return tool_err("slot is required (first_key | last_key | keys | ref_images | ref_videos | audio)");
     };
     let action = args.get_str("action").unwrap_or("set");
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -4210,7 +4237,7 @@ fn tool_generate_video_inner(
     args: &JsonValue,
     mut sse_ctx: Option<(&mut SseStream<'_>, Option<&JsonValue>)>,
 ) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -4464,7 +4491,11 @@ fn tool_get_queue(state: &AppState, args: &JsonValue) -> JsonValue {
 
 fn tool_cancel_generation(state: &AppState, args: &JsonValue) -> JsonValue {
     if args.get_bool("clear_waiting").unwrap_or(false) {
-        let gpu_bus = args.get_str("gpu_pci_bus").filter(|s| !s.trim().is_empty());
+        let gpu_bus = args.get_str("gpu_pci_bus").map(str::trim).filter(|s| !s.is_empty());
+        let clear_all = args.get_bool("all").unwrap_or(false);
+        if gpu_bus.is_none() && !clear_all {
+            return tool_err("Specify gpu_pci_bus or set all=true when clear_waiting=true");
+        }
         let cleared = state.jobs.cancel_all_queued(&state.store, gpu_bus);
         let mut m = JsonValue::obj();
         m.insert("ok".into(), JsonValue::Bool(true));
@@ -4586,7 +4617,7 @@ fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
 }
 
 fn tool_upload_take_video(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -4698,7 +4729,7 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     let Some(tid) = args.get_str("take_id").filter(|s| !s.trim().is_empty()) else {
         return tool_err("take_id is required");
     };
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -4714,11 +4745,7 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         let Some(take) = proj.takes.iter().find(|t| t.id == tid).cloned() else {
             return tool_err(format!("Take not found: {}", tid));
         };
-        let cidx = if let Some(i) = proj.cuts.iter().position(|c| c.id == take.cut_id) {
-            i
-        } else if let Some(i) = proj.cuts.iter().position(|c| c.number == take.cut_number) {
-            i
-        } else {
+        let Some(cidx) = proj.cuts.iter().position(|c| c.id == take.cut_id) else {
             return tool_err("Cut for this take no longer exists");
         };
         if let Err(conflict) = check_optimistic_concurrency(
@@ -4780,8 +4807,8 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     tool_result(JsonValue::from_obj(m), false)
 }
 
-fn tool_delete_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+fn tool_delete_takes(state: &AppState, _sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -4953,11 +4980,18 @@ fn tool_download_media(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
 }
 
 fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
-        Ok(p) => p,
-        Err(e) => return tool_err(e),
-    };
     let action = args.get_str("action").unwrap_or("get").trim().to_ascii_lowercase();
+    let pid = if action == "get" {
+        match resolve_project_id(state, sid, args) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        }
+    } else {
+        match require_project_id(args) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        }
+    };
     let sess = state.mcp.get_session_clone(sid);
     let st = state.store.lock().unwrap();
     let mut proj = match st.load_project(&pid) {
@@ -5366,8 +5400,8 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
     }
 }
 
-fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
-    let pid = match resolve_project_id(state, sid, args) {
+fn tool_render_sequence(state: &AppState, _sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -5377,6 +5411,9 @@ fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -
     let mut opts = media::RenderSequenceOptions::default();
     if let Some(inc) = args.get_bool("include_inserts") {
         opts.include_inserts = inc;
+    }
+    if let Some(au) = args.get_bool("allow_unshot") {
+        opts.allow_unshot = au;
     }
     if let Some(w) = args.get_u64("width") {
         if w >= 64 {
@@ -5403,30 +5440,25 @@ fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         }
     }
 
-    let (rec, file_path) = {
+    // A14: Execute sequence rendering without holding the global ProjectStore mutex
+    let rec = match media::render_cut_sequence_unlocked(
+        &state.cfg,
+        &state.store,
+        &pid,
+        start_cut,
+        end_cut,
+        name,
+        &opts,
+    ) {
+        Ok(r) => r,
+        Err(e) => return tool_err(e),
+    };
+    let file_path = {
         let st = state.store.lock().unwrap();
-        let mut proj = match st.load_project(&pid) {
-            Ok(p) => p,
+        match st.renders_dir(&pid) {
+            Ok(d) => d.join(&rec.file_name),
             Err(e) => return tool_err(e),
-        };
-        let rec = match media::render_cut_sequence(
-            &state.cfg,
-            &st,
-            &mut proj,
-            start_cut,
-            end_cut,
-            name,
-            &opts,
-        ) {
-            Ok(r) => r,
-            Err(e) => return tool_err(e),
-        };
-        let rdir = match st.renders_dir(&proj.id) {
-            Ok(d) => d,
-            Err(e) => return tool_err(e),
-        };
-        let fp = rdir.join(&rec.file_name);
-        (rec, fp)
+        }
     };
 
     let saved_to = if let Some(dest) = args.get_str("save_to").filter(|s| !s.trim().is_empty()) {
@@ -5497,14 +5529,14 @@ fn tool_list_renders(state: &AppState, sid: Option<&str>, args: &JsonValue) -> J
     tool_result(JsonValue::from_obj(m), false)
 }
 
-fn tool_delete_render(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+fn tool_delete_render(state: &AppState, _sid: Option<&str>, args: &JsonValue) -> JsonValue {
     let Some(rid) = args.get_str("render_id").filter(|s| !s.trim().is_empty()) else {
         return tool_err("render_id is required");
     };
     if sanitize_id(rid).is_err() {
         return tool_err("Invalid render_id");
     }
-    let pid = match resolve_project_id(state, sid, args) {
+    let pid = match require_project_id(args) {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
@@ -5518,9 +5550,10 @@ fn tool_delete_render(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
         Err(e) => return tool_err(e),
     };
     let before = proj.renders.len();
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
     proj.renders.retain(|r| {
         if r.id == rid {
-            let _ = fs::remove_file(rdir.join(&r.file_name));
+            files_to_remove.push(rdir.join(&r.file_name));
             false
         } else {
             true
@@ -5529,8 +5562,14 @@ fn tool_delete_render(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
     if proj.renders.len() == before {
         return tool_err(format!("Render not found: {}", rid));
     }
+    proj.touch_project(now_unix_secs());
     if let Err(e) = st.save_project(&proj) {
         return tool_err(e);
+    }
+    for p in files_to_remove {
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
     }
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
@@ -6117,8 +6156,9 @@ pub fn tools_manifest() -> JsonValue {
             "Cancel a running or queued generation job by job_id, or clear all waiting jobs (optionally scoped to one GPU).",
             vec![
                 ("job_id", prop("string", "Job ID to cancel.")),
-                ("clear_waiting", prop("boolean", "Cancel all waiting jobs instead of a single job_id.")),
+                ("clear_waiting", prop("boolean", "Cancel waiting jobs instead of a single job_id. Requires gpu_pci_bus or all=true.")),
                 ("gpu_pci_bus", prop("string", "Limit clear_waiting to a single GPU PCI bus ID.")),
+                ("all", prop("boolean", "Required with clear_waiting=true when clearing all GPUs.")),
             ],
             &[],
         ),
@@ -6832,6 +6872,239 @@ mod tests {
         let written = fs::read_to_string(&cfg_file).unwrap();
         assert!(written.contains("W0"));
         assert!(written.contains("W1"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase1_a01_a02_a03_a05_a07_regressions() {
+        let tmp_dir = std::env::temp_dir().join(format!("h3_p1_mcp_{}", make_unique_id("t")));
+        let mut cfg = crate::config::AppConfig::load();
+        cfg.data_dir = tmp_dir.clone();
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = store.create_project("Phase1Reg", 1280, 704, 24).unwrap();
+        let now = now_unix_secs();
+
+        // Add Cut 1 (unselected take), Cut 2 (wrong-cut take), Cut 3 (missing master), Cut 4 (valid master)
+        let c1 = CutRecord::new("cut_1".into(), 1, "Cut 1".into(), now);
+        let mut c2 = CutRecord::new("cut_2".into(), 2, "Cut 2".into(), now);
+        c2.active_take_id = Some("take_of_c1".into());
+        let mut c3 = CutRecord::new("cut_3".into(), 3, "Cut 3".into(), now);
+        c3.active_take_id = Some("take_missing_master".into());
+        let mut c4 = CutRecord::new("cut_4".into(), 4, "Cut 4".into(), now);
+        c4.active_take_id = Some("take_valid".into());
+        proj.cuts = vec![c1, c2, c3, c4];
+
+        let odir = store.outputs_dir(&proj.id).unwrap();
+        fs::create_dir_all(&odir).unwrap();
+        fs::write(odir.join("c1_prev.mp4"), b"dummy-c1").unwrap();
+        fs::write(odir.join("c3_prev.mp4"), b"dummy-c3-prev").unwrap();
+        fs::write(odir.join("c4_master.mp4"), b"dummy-c4-master").unwrap();
+
+        let make_t = |id: &str, cid: &str, cnum: i32, master: Option<&str>, prev: Option<&str>| {
+            let mut t = build_take_from_body(&JsonValue::from_obj(JsonValue::obj()), &CutRecord::new(cid.into(), cnum, "C".into(), now));
+            t.id = id.into();
+            t.status = "done".into();
+            t.video_master = master.map(String::from);
+            t.video_preview = prev.map(String::from);
+            t
+        };
+        proj.takes.push(make_t("take_of_c1", "cut_1", 1, None, Some("c1_prev.mp4")));
+        proj.takes.push(make_t("take_missing_master", "cut_3", 3, Some("c3_master_gone.mp4"), Some("c3_prev.mp4")));
+        proj.takes.push(make_t("take_valid", "cut_4", 4, Some("c4_master.mp4"), None));
+        // Also add an old take belonging to a deleted Cut 7, plus a brand-new Cut 7
+        proj.takes.push(make_t("take_deleted_c7", "cut_7_deleted", 7, None, Some("c1_prev.mp4")));
+        proj.cuts.push(CutRecord::new("cut_7_new".into(), 7, "New Cut 7".into(), now));
+
+        // Add 2 renders: 1 existing MP4 and 1 missing MP4 (A07 backup filter check)
+        let rdir = store.renders_dir(&proj.id).unwrap();
+        fs::create_dir_all(&rdir).unwrap();
+        fs::write(rdir.join("render_ok.mp4"), b"mp4-bytes").unwrap();
+        proj.renders.push(crate::store::RenderRecord {
+            id: "render_ok".into(),
+            name: "OK".into(),
+            created_at: now,
+            start_cut: 4,
+            end_cut: 4,
+            file_name: "render_ok.mp4".into(),
+            duration_sec: 5.0,
+            width: Some(1280),
+            height: Some(704),
+            fps: Some(24),
+            segments: JsonValue::Array(Vec::new()),
+        });
+        proj.renders.push(crate::store::RenderRecord {
+            id: "render_gone".into(),
+            name: "Missing".into(),
+            created_at: now,
+            start_cut: 4,
+            end_cut: 4,
+            file_name: "render_gone.mp4".into(),
+            duration_sec: 5.0,
+            width: Some(1280),
+            height: Some(704),
+            fps: Some(24),
+            segments: JsonValue::Array(Vec::new()),
+        });
+        store.save_project(&proj).unwrap();
+
+        // A01: Cut 1 has unselected active_take_id (None) even though a done take exists -> Unselected & render rejects
+        assert!(matches!(
+            media::resolve_cut_video_for_sequence_strict(&proj, &odir, &proj.cuts[0]),
+            media::CutVideoResolve::Unselected
+        ));
+        let err_c1 = media::render_cut_sequence(&cfg, &store, &mut proj, 1, 1, "r1", &media::RenderSequenceOptions::default()).unwrap_err();
+        assert!(err_c1.contains("未選択"), "unexpected err: {}", err_c1);
+
+        // A02: Cut 2 points to Cut 1's take -> WrongCutTake & render rejects
+        assert!(matches!(
+            media::resolve_cut_video_for_sequence_strict(&proj, &odir, &proj.cuts[1]),
+            media::CutVideoResolve::WrongCutTake { .. }
+        ));
+        let err_c2 = media::render_cut_sequence(&cfg, &store, &mut proj, 2, 2, "r2", &media::RenderSequenceOptions::default()).unwrap_err();
+        assert!(err_c2.contains("別カット"), "unexpected err: {}", err_c2);
+
+        // A03: Cut 3 has missing master file -> MissingMasterFile (NO silent downgrade to preview!)
+        assert!(matches!(
+            media::resolve_cut_video_for_sequence_strict(&proj, &odir, &proj.cuts[2]),
+            media::CutVideoResolve::MissingMasterFile { .. }
+        ));
+        let err_c3 = media::render_cut_sequence(&cfg, &store, &mut proj, 3, 3, "r3", &media::RenderSequenceOptions::default()).unwrap_err();
+        assert!(err_c3.contains("欠損"), "unexpected err: {}", err_c3);
+
+        // Valid Cut 4 resolves cleanly as master
+        assert!(matches!(
+            media::resolve_cut_video_for_sequence_strict(&proj, &odir, &proj.cuts[3]),
+            media::CutVideoResolve::Found { source_kind: "master", .. }
+        ));
+
+        // A07: Backup plan filters out missing render from project.json
+        let (proj_bytes, files, _) = crate::plan_project_backup_files(&store, &proj, false, true).unwrap();
+        let backed = json::parse_json(&String::from_utf8(proj_bytes).unwrap()).unwrap();
+        let renders_arr = backed.get("renders").unwrap().as_array().unwrap();
+        assert_eq!(renders_arr.len(), 1);
+        assert_eq!(renders_arr[0].get_str("id"), Some("render_ok"));
+        assert!(files.iter().any(|(rel, _, _)| rel == "renders/render_ok.mp4"));
+        assert!(!files.iter().any(|(rel, _, _)| rel == "renders/render_gone.mp4"));
+
+        // Build AppState to verify MCP tools (A02 select_take, A05 cancel_generation, A07 delete_project)
+        let state = AppState {
+            cfg: std::sync::Arc::new(cfg),
+            store: std::sync::Arc::new(Mutex::new(store)),
+            jobs: crate::engine::JobManager::new(),
+            mcp: std::sync::Arc::new(McpState::new()),
+        };
+
+        // A02: select_take for deleted Cut 7 must NOT silently adopt onto new Cut 7!
+        let r_sel = tool_select_take(
+            &state,
+            None,
+            &json::parse_json(&format!(r#"{{"project_id":"{}","take_id":"take_deleted_c7"}}"#, proj.id)).unwrap(),
+        );
+        assert_eq!(r_sel.get_bool("isError"), Some(true));
+
+        // A05: cancel_generation(clear_waiting=true) without gpu_pci_bus or all=true must error
+        let r_clr_bad = tool_cancel_generation(&state, &json::parse_json(r#"{"clear_waiting":true}"#).unwrap());
+        assert_eq!(r_clr_bad.get_bool("isError"), Some(true));
+        let r_clr_ok = tool_cancel_generation(&state, &json::parse_json(r#"{"clear_waiting":true,"all":true}"#).unwrap());
+        assert_eq!(r_clr_ok.get_bool("isError"), Some(false));
+
+        // A07: delete_project must be rejected while an active job exists for that project
+        {
+            let mut jg = state.jobs.jobs.lock().unwrap();
+            jg.insert(
+                "job_block_del".into(),
+                crate::engine::JobState {
+                    job_id: "job_block_del".into(),
+                    project_id: proj.id.clone(),
+                    project_name: "Phase1Reg".into(),
+                    take_id: "take_of_c1".into(),
+                    cut_id: "cut_1".into(),
+                    cut_number: 1,
+                    cut_name: "Cut 1".into(),
+                    prompt_preview: String::new(),
+                    summary: String::new(),
+                    specs: String::new(),
+                    gpu_pci_bus: "01".into(),
+                    model_label: "ref2va".into(),
+                    initial_active_take_id: None,
+                    created_at: now,
+                    started_at: Some(now),
+                    started_instant: Some(std::time::Instant::now()),
+                    status: "running".into(),
+                    phase: "running".into(),
+                    progress_pct: 50,
+                    elapsed_sec: 1.0,
+                    logs: Vec::new(),
+                    cancel_file: PathBuf::from("c"),
+                    error: None,
+                },
+            );
+        }
+        let r_del = tool_delete_project(
+            &state,
+            None,
+            &json::parse_json(&format!(r#"{{"project_id":"{}"}}"#, proj.id)).unwrap(),
+        );
+        assert_eq!(r_del.get_bool("isError"), Some(true));
+        assert!(state.store.lock().unwrap().load_project(&proj.id).is_ok());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase2_a12_strict_write_project_id_and_a13_strict_probe() {
+        let tmp_dir = std::env::temp_dir().join(format!("h3_p2_mcp_{}", make_unique_id("t")));
+        let mut cfg = crate::config::AppConfig::load();
+        cfg.data_dir = tmp_dir.clone();
+        cfg.ffprobe_exe = PathBuf::from("__nonexistent_ffprobe__");
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let proj = store.create_project("Phase2Reg", 1280, 704, 24).unwrap();
+
+        // A13: probe_video_strict MUST fail when ffprobe is unavailable (never return silent dummy 1280x704!)
+        let dummy_mp4 = tmp_dir.join("dummy.mp4");
+        fs::write(&dummy_mp4, b"not-even-probed").unwrap();
+        assert!(media::probe_video_strict(&cfg, &dummy_mp4).is_err());
+
+        let state = AppState {
+            cfg: std::sync::Arc::new(cfg),
+            store: std::sync::Arc::new(Mutex::new(store)),
+            jobs: crate::engine::JobManager::new(),
+            mcp: std::sync::Arc::new(McpState::new()),
+        };
+        // Even when session has selected_project_id set, mutating tools MUST require explicit project_id (A12)
+        state.mcp.update_session(Some("s1"), |s| {
+            s.selected_project_id = Some(proj.id.clone());
+        });
+
+        let r_create = tool_create_cut(&state, Some("s1"), &json::parse_json(r#"{"number":1,"name":"C1"}"#).unwrap());
+        assert_eq!(r_create.get_bool("isError"), Some(true));
+        let r_del_cut = tool_delete_cut(&state, Some("s1"), &json::parse_json(r#"{"cut_number":0}"#).unwrap());
+        assert_eq!(r_del_cut.get_bool("isError"), Some(true));
+        let r_cd_write = tool_cut_details(&state, Some("s1"), &json::parse_json(r#"{"cut_number":0,"comment":"hi"}"#).unwrap());
+        assert_eq!(r_cd_write.get_bool("isError"), Some(true));
+        let r_pd_write = tool_project_details(&state, Some("s1"), &json::parse_json(r#"{"comment":"hi"}"#).unwrap());
+        assert_eq!(r_pd_write.get_bool("isError"), Some(true));
+        let r_seq_write = tool_sequence_edit(&state, Some("s1"), &json::parse_json(r#"{"action":"set_cut","cut_number":0,"fit_mode":"crop"}"#).unwrap());
+        assert_eq!(r_seq_write.get_bool("isError"), Some(true));
+        let r_render = tool_render_sequence(&state, Some("s1"), &json::parse_json(r#"{"start_cut":0,"end_cut":0}"#).unwrap());
+        assert_eq!(r_render.get_bool("isError"), Some(true));
+
+        // Meanwhile read-only calls still succeed via session fallback
+        let r_list = tool_list_cuts(&state, Some("s1"), &json::parse_json(r#"{}"#).unwrap());
+        assert_eq!(r_list.get_bool("isError"), Some(false));
+        let r_cd_read = tool_cut_details(&state, Some("s1"), &json::parse_json(r#"{"cut_number":0}"#).unwrap());
+        assert_eq!(r_cd_read.get_bool("isError"), Some(false));
+        let r_seq_read = tool_sequence_edit(&state, Some("s1"), &json::parse_json(r#"{"action":"get"}"#).unwrap());
+        assert_eq!(r_seq_read.get_bool("isError"), Some(false));
+
+        // Explicit project_id write succeeds
+        let r_create_ok = tool_create_cut(
+            &state,
+            Some("s1"),
+            &json::parse_json(&format!(r#"{{"project_id":"{}","number":1,"name":"C1"}}"#, proj.id)).unwrap(),
+        );
+        assert_eq!(r_create_ok.get_bool("isError"), Some(false));
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

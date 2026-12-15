@@ -1429,6 +1429,7 @@ pub struct JobMeta {
     pub specs: String,
     pub gpu_pci_bus: String,
     pub model_label: String,
+    pub initial_active_take_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1445,6 +1446,7 @@ pub struct JobState {
     pub specs: String,
     pub gpu_pci_bus: String,
     pub model_label: String,
+    pub initial_active_take_id: Option<String>,
     pub created_at: u64,
     pub started_at: Option<u64>,
     pub started_instant: Option<Instant>,
@@ -1713,16 +1715,41 @@ pub(crate) fn remote_poll_backoff_ms(consecutive_errs: usize) -> u64 {
     (500u64 << shift).min(5_000)
 }
 
+fn normalize_local_pci_bus(bus: &str) -> String {
+    let mut b = bus.trim().to_ascii_uppercase();
+    if let Some(stripped) = b.strip_prefix("PCI ") {
+        b = stripped.trim().to_string();
+    }
+    if b.is_empty() || b == "AUTO" {
+        return "auto".to_string();
+    }
+    // Canonicalize full/partial PCI strings:
+    //   "0000:02:00.0" or "00000000:02:00.0" -> "02"
+    //   "02:00.0" or "02:00" -> "02"
+    //   "2" -> "02"
+    let segs: Vec<&str> = b.split(':').collect();
+    let core = if segs.len() >= 3 {
+        segs[1].trim()
+    } else if segs.len() == 2 {
+        segs[0].trim()
+    } else {
+        b.as_str()
+    };
+    if core.is_empty() {
+        return "auto".to_string();
+    }
+    if core.len() == 1 && core.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("0{}", core)
+    } else {
+        core.to_string()
+    }
+}
+
 pub fn normalize_gpu_key(bus: &str) -> String {
     if let Some((node, rbus)) = crate::remote::parse_remote_gpu_key(bus) {
-        return format!("{}@{}", node, rbus);
+        return format!("{}@{}", node, normalize_local_pci_bus(&rbus));
     }
-    let b = bus.trim().to_ascii_uppercase();
-    if b.is_empty() {
-        "auto".to_string()
-    } else {
-        b
-    }
+    normalize_local_pci_bus(bus)
 }
 
 struct GpuLane {
@@ -1902,16 +1929,24 @@ impl JobManager {
                             }
                             if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
                                 if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
-                                    if let Some(ref ep) = updated_take.enhanced_prompt {
-                                        sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                    // A11: Only write back enhanced prompt if the cut's prompt & assets still match this take
+                                    let same_prompt = sm
+                                        .get("prompt")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        == updated_take.prompt.trim();
+                                    if same_prompt {
+                                        if let Some(ref ep) = updated_take.enhanced_prompt {
+                                            sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                        }
+                                        if let Some(ref en) = updated_take.enhanced_negative_prompt {
+                                            sm.insert(
+                                                "enhanced_negative_prompt".into(),
+                                                JsonValue::Str(en.clone()),
+                                            );
+                                        }
                                     }
-                                    if let Some(ref en) = updated_take.enhanced_negative_prompt {
-                                        sm.insert(
-                                            "enhanced_negative_prompt".into(),
-                                            JsonValue::Str(en.clone()),
-                                        );
-                                    }
-                                    sm.remove("enhanced_source_key");
                                 }
                             }
                             let _ = st.save_project(&proj);
@@ -1946,16 +1981,24 @@ impl JobManager {
                                         }
                                         if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
                                             if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
-                                                if let Some(ref ep) = updated_take.enhanced_prompt {
-                                                    sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                                // A11: Preserve enhanced_source_key and only write back when cut prompt still matches
+                                                let same_prompt = sm
+                                                    .get("prompt")
+                                                    .and_then(JsonValue::as_str)
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    == updated_take.prompt.trim();
+                                                if same_prompt {
+                                                    if let Some(ref ep) = updated_take.enhanced_prompt {
+                                                        sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                                    }
+                                                    if let Some(ref en) = updated_take.enhanced_negative_prompt {
+                                                        sm.insert(
+                                                            "enhanced_negative_prompt".into(),
+                                                            JsonValue::Str(en.clone()),
+                                                        );
+                                                    }
                                                 }
-                                                if let Some(ref en) = updated_take.enhanced_negative_prompt {
-                                                    sm.insert(
-                                                        "enhanced_negative_prompt".into(),
-                                                        JsonValue::Str(en.clone()),
-                                                    );
-                                                }
-                                                sm.remove("enhanced_source_key");
                                             }
                                         }
                                         let _ = st.save_project(&proj);
@@ -2654,6 +2697,55 @@ impl JobManager {
             .map(|j| j.job_id.clone())
     }
 
+    pub fn lane_active_count(&self, gpu_pci_bus: &str) -> usize {
+        let key = normalize_gpu_key(gpu_pci_bus);
+        let q_len = self
+            .find_lane(&key)
+            .map(|l| l.queue.lock().unwrap().len())
+            .unwrap_or(0);
+        let running = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|j| j.status == "running" && normalize_gpu_key(&j.gpu_pci_bus) == key)
+            .count();
+        q_len + running
+    }
+
+    /// A08: Pick the best concrete local GPU PCI bus taking BOTH live VRAM/utilization
+    /// AND Studio's own lane reservations into account.
+    pub fn resolve_best_local_gpu(&self, gpus: &[GpuInfo]) -> Option<String> {
+        let mut best: Option<(usize, bool, f64, String)> = None;
+        for g in gpus {
+            if g.is_remote() || !g.online {
+                continue;
+            }
+            let key = normalize_gpu_key(&g.pci_bus);
+            if key == "auto" {
+                continue;
+            }
+            let active = self.lane_active_count(&key);
+            let idle_hw = g.free_gib >= 14.0 && (g.util_pct == Some(0) || g.util_pct.is_none());
+            let better = match &best {
+                None => true,
+                Some((b_act, b_idle, b_free, _)) => {
+                    if active != *b_act {
+                        active < *b_act
+                    } else if idle_hw != *b_idle {
+                        idle_hw
+                    } else {
+                        g.free_gib > *b_free
+                    }
+                }
+            };
+            if better {
+                best = Some((active, idle_hw, g.free_gib, key));
+            }
+        }
+        best.map(|(_, _, _, k)| k)
+    }
+
     pub fn has_active_jobs_on_gpu(&self, gpu_pci_bus: &str) -> bool {
         let key = normalize_gpu_key(gpu_pci_bus);
         let q_nonempty = self
@@ -2927,19 +3019,45 @@ impl JobManager {
             return Ok(true);
         }
 
-        // 2. Otherwise check running job
-        let cancel_path = {
+        // 2. Otherwise check job state (handles both running jobs AND A09 popped-but-not-yet-running queued jobs)
+        let mut cancel_persisted_queued: Option<(String, String)> = None;
+        let cancel_path: Option<PathBuf> = {
             let mut guard = self.jobs.lock().unwrap();
             let job = guard
                 .get_mut(job_id)
                 .ok_or_else(|| "job not found".to_string())?;
-            if job.status != "running" {
+            if job.status == "queued" {
+                // A09: Job was just popped from lane.queue by dispatcher before entering running.
+                // Mark cancelled here so dispatcher skips execution immediately.
+                job.status = "cancelled".to_string();
+                job.phase = "キャンセル済み（開始直前に停止）".to_string();
+                job.error = Some("キューからキャンセルされました".to_string());
+                cancel_persisted_queued = Some((job.project_id.clone(), job.take_id.clone()));
+                None
+            } else if job.status != "running" {
                 return Ok(true);
+            } else {
+                job.phase = "キャンセル要求中（現在の層が完了次第停止）...".to_string();
+                Some(job.cancel_file.clone())
             }
-            job.phase = "キャンセル要求中（現在の層が完了次第停止）...".to_string();
-            job.cancel_file.clone()
         };
-        fs::write(&cancel_path, b"cancel").map_err(|e| format!("write cancel file: {}", e))?;
+        if let Some((pid, tid)) = cancel_persisted_queued {
+            if pid != "__remote__" {
+                if let Ok(st) = store.lock() {
+                    if let Ok(mut proj) = st.load_project(&pid) {
+                        if let Some(t) = proj.takes.iter_mut().find(|x| x.id == tid) {
+                            t.status = "cancelled".to_string();
+                            t.error = Some("キューからキャンセルされました".to_string());
+                            let _ = st.save_project(&proj);
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        if let Some(cp) = cancel_path {
+            fs::write(&cp, b"cancel").map_err(|e| format!("write cancel file: {}", e))?;
+        }
         Ok(false)
     }
 
@@ -3016,53 +3134,6 @@ impl JobManager {
         let job_id = crate::store::make_unique_id("job");
         let was_busy = self.has_active_jobs_on_gpu(&gpu_key);
         let has_enhance = pending_enhance.is_some();
-        {
-            let mut guard = self.jobs.lock().unwrap();
-            guard.insert(
-                job_id.clone(),
-                JobState {
-                    job_id: job_id.clone(),
-                    project_id: project_id.clone(),
-                    project_name: meta.project_name.clone(),
-                    take_id: take_id.clone(),
-                    cut_id: meta.cut_id.clone(),
-                    cut_number: meta.cut_number,
-                    cut_name: meta.cut_name.clone(),
-                    prompt_preview: meta.prompt_preview.clone(),
-                    summary: meta.summary.clone(),
-                    specs: meta.specs.clone(),
-                    gpu_pci_bus: gpu_key.clone(),
-                    model_label: meta.model_label.clone(),
-                    created_at: now_unix_secs(),
-                    started_at: None,
-                    started_instant: None,
-                    status: "queued".to_string(),
-                    phase: if was_busy {
-                        format!("GPU {} キュー待機中...", gpu_key)
-                    } else if has_enhance {
-                        "✨ プロンプト強化中...".to_string()
-                    } else if is_remote {
-                        "仮想キューへ送信準備中...".to_string()
-                    } else if keep_model {
-                        "常駐ワーカーへジョブ送信中...".to_string()
-                    } else {
-                        "h3rust.exe 起動中...".to_string()
-                    },
-                    progress_pct: if was_busy { 0 } else { 2 },
-                    elapsed_sec: 0.0,
-                    logs: if has_enhance {
-                        vec!["[Enhancer] プロンプト強化をキュー先頭で実行予定...".to_string()]
-                    } else if let Some(ref r) = remote {
-                        vec![format!("[Remote:{}] 仮想キュー ({}) PCI {} へ投入", r.node.id, r.node.name, r.remote_pci_bus)]
-                    } else {
-                        vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))]
-                    },
-                    cancel_file: cancel_file.clone(),
-                    error: None,
-                },
-            );
-        }
-
         let is_inbound_remote = project_id == "__remote__";
         if !is_inbound_remote {
             if let Ok(st) = store.lock() {
@@ -3074,8 +3145,57 @@ impl JobManager {
                 }
             }
         }
+        // A09: Lock lane.queue -> jobs together so jobs map insertion and queue push are atomic
+        // (eliminating the unqueued-ghost window and matching cancel_job's lock order).
         let queue_pos = {
             let mut q = lane.queue.lock().unwrap();
+            {
+                let mut guard = self.jobs.lock().unwrap();
+                guard.insert(
+                    job_id.clone(),
+                    JobState {
+                        job_id: job_id.clone(),
+                        project_id: project_id.clone(),
+                        project_name: meta.project_name.clone(),
+                        take_id: take_id.clone(),
+                        cut_id: meta.cut_id.clone(),
+                        cut_number: meta.cut_number,
+                        cut_name: meta.cut_name.clone(),
+                        prompt_preview: meta.prompt_preview.clone(),
+                        summary: meta.summary.clone(),
+                        specs: meta.specs.clone(),
+                        gpu_pci_bus: gpu_key.clone(),
+                        model_label: meta.model_label.clone(),
+                        initial_active_take_id: meta.initial_active_take_id.clone(),
+                        created_at: now_unix_secs(),
+                        started_at: None,
+                        started_instant: None,
+                        status: "queued".to_string(),
+                        phase: if was_busy {
+                            format!("GPU {} キュー待機中...", gpu_key)
+                        } else if has_enhance {
+                            "✨ プロンプト強化中...".to_string()
+                        } else if is_remote {
+                            "仮想キューへ送信準備中...".to_string()
+                        } else if keep_model {
+                            "常駐ワーカーへジョブ送信中...".to_string()
+                        } else {
+                            "h3rust.exe 起動中...".to_string()
+                        },
+                        progress_pct: if was_busy { 0 } else { 2 },
+                        elapsed_sec: 0.0,
+                        logs: if has_enhance {
+                            vec!["[Enhancer] プロンプト強化をキュー先頭で実行予定...".to_string()]
+                        } else if let Some(ref r) = remote {
+                            vec![format!("[Remote:{}] 仮想キュー ({}) PCI {} へ投入", r.node.id, r.node.name, r.remote_pci_bus)]
+                        } else {
+                            vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))]
+                        },
+                        cancel_file: cancel_file.clone(),
+                        error: None,
+                    },
+                );
+            }
             q.push_back(QueuedTask {
                 job_id: job_id.clone(),
                 cfg,
@@ -3085,7 +3205,7 @@ impl JobManager {
                 args,
                 out_prefix,
                 cancel_file,
-                gpu_pci_bus: meta.gpu_pci_bus,
+                gpu_pci_bus: gpu_key,
                 model_label: meta.model_label,
                 keep_model,
                 pending_enhance,
@@ -3395,13 +3515,31 @@ impl JobManager {
         let thumb_name = format!("{}_thumb.jpg", take_id);
 
         let odir = out_prefix.parent().unwrap_or_else(|| Path::new("."));
-        let has_preview = odir.join(&preview_name).is_file();
-        let has_master = odir.join(&master_name).is_file();
-        let has_wav = odir.join(&wav_name).is_file();
+        let non_empty_file = |p: &Path| {
+            fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        };
+        let has_preview = non_empty_file(&odir.join(&preview_name));
+        let has_master = non_empty_file(&odir.join(&master_name));
+        let has_wav = non_empty_file(&odir.join(&wav_name));
+
+        // A07: Never record a job as "done" if neither preview nor master video file exists (> 0 bytes).
+        let mut final_status = status.to_string();
+        let mut final_error = error;
+        if final_status == "done" && !has_preview && !has_master {
+            final_status = "failed".to_string();
+            final_error = Some(
+                "生成プロセスは終了しましたが、出力動画ファイルが見つかりません（未出力または 0 バイト）".to_string(),
+            );
+        }
+
+        let initial_active_take_id = {
+            let guard = self.jobs.lock().unwrap();
+            guard.get(job_id).and_then(|j| j.initial_active_take_id.clone())
+        };
 
         let is_inbound_remote = project_id == "__remote__";
         let mut has_thumb = false;
-        if !is_inbound_remote && status == "done" {
+        if !is_inbound_remote && final_status == "done" {
             let thumb_src = if has_preview {
                 Some(odir.join(&preview_name))
             } else if has_master {
@@ -3412,60 +3550,97 @@ impl JobManager {
             if let Some(src) = thumb_src {
                 let dst = odir.join(&thumb_name);
                 if crate::media::make_thumbnail(cfg, &src, &dst).is_ok() {
-                    has_thumb = dst.is_file();
+                    has_thumb = non_empty_file(&dst);
                 }
             }
         }
 
         // Update persisted ProjectData (skip for inbound remote scratch jobs)
+        let mut persist_err: Option<String> = None;
         if !is_inbound_remote {
-            if let Ok(st) = store.lock() {
-                if let Ok(mut proj) = st.load_project(project_id) {
-                    let mut target_cut_id = String::new();
-                    for t in &mut proj.takes {
-                        if t.id == take_id {
-                            t.status = status.to_string();
-                            t.elapsed_sec = (elapsed * 10.0).round() / 10.0;
-                            t.error = error.clone();
-                            if has_preview {
-                                t.video_preview = Some(preview_name.clone());
+            match store.lock() {
+                Ok(st) => match st.load_project(project_id) {
+                    Ok(mut proj) => {
+                        let mut target_cut_id = String::new();
+                        for t in &mut proj.takes {
+                            if t.id == take_id {
+                                t.status = final_status.clone();
+                                t.elapsed_sec = (elapsed * 10.0).round() / 10.0;
+                                t.error = final_error.clone();
+                                if has_preview {
+                                    t.video_preview = Some(preview_name.clone());
+                                }
+                                if has_master {
+                                    t.video_master = Some(master_name.clone());
+                                }
+                                if has_wav {
+                                    t.audio_wav = Some(wav_name.clone());
+                                }
+                                if has_thumb {
+                                    t.thumb = Some(thumb_name.clone());
+                                }
+                                target_cut_id = t.cut_id.clone();
+                                break;
                             }
-                            if has_master {
-                                t.video_master = Some(master_name.clone());
+                        }
+                        // A01: Only auto-adopt this newly generated take if the user did NOT
+                        // manually switch active_take_id while this job was running/queued.
+                        if final_status == "done" && !target_cut_id.is_empty() {
+                            let valid_done_ids: std::collections::HashSet<&str> = proj
+                                .takes
+                                .iter()
+                                .filter(|t| t.cut_id == target_cut_id && t.status == "done")
+                                .map(|t| t.id.as_str())
+                                .collect();
+                            if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
+                                let cur_is_broken = cut
+                                    .active_take_id
+                                    .as_deref()
+                                    .is_some_and(|aid| !valid_done_ids.contains(aid));
+                                let unchanged_since_enqueue =
+                                    cut.active_take_id == initial_active_take_id;
+                                if cut.active_take_id.is_none()
+                                    || cur_is_broken
+                                    || unchanged_since_enqueue
+                                {
+                                    cut.active_take_id = Some(take_id.to_string());
+                                }
                             }
-                            if has_wav {
-                                t.audio_wav = Some(wav_name.clone());
-                            }
-                            if has_thumb {
-                                t.thumb = Some(thumb_name.clone());
-                            }
-                            target_cut_id = t.cut_id.clone();
-                            break;
+                        }
+                        let now_fin = crate::store::now_unix_secs();
+                        if !target_cut_id.is_empty() {
+                            proj.touch_cut_by_id(&target_cut_id, now_fin);
+                        } else {
+                            proj.touch_project(now_fin);
+                        }
+                        if let Err(e) = st.save_project(&proj) {
+                            persist_err = Some(format!("project.json の保存に失敗: {}", e));
                         }
                     }
-                    if status == "done" && !target_cut_id.is_empty() {
-                        if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
-                            cut.active_take_id = Some(take_id.to_string());
-                        }
+                    Err(e) => {
+                        persist_err = Some(format!("プロジェクト読込失敗: {}", e));
                     }
-                    let now_fin = crate::store::now_unix_secs();
-                    if !target_cut_id.is_empty() {
-                        proj.touch_cut_by_id(&target_cut_id, now_fin);
-                    } else {
-                        proj.touch_project(now_fin);
-                    }
-                    let _ = st.save_project(&proj);
+                },
+                Err(e) => {
+                    persist_err = Some(format!("ストアロック取得失敗: {}", e));
                 }
+            }
+        }
+
+        if let Some(pe) = persist_err {
+            if final_status == "done" {
+                final_status = "failed".to_string();
+                final_error = Some(pe);
             }
         }
 
         let mut guard = self.jobs.lock().unwrap();
         if let Some(job) = guard.get_mut(job_id) {
-            job.status = status.to_string();
+            job.status = final_status.clone();
             job.elapsed_sec = elapsed;
-            job.error = error;
-            job.progress_pct = if status == "done" { 100 } else { job.progress_pct };
-            job.phase = match status {
+            job.error = final_error;
+            job.progress_pct = if final_status == "done" { 100 } else { job.progress_pct };
+            job.phase = match final_status.as_str() {
                 "done" => format!("完了 ({:.1}秒)", elapsed),
                 "cancelled" => "キャンセル済み".to_string(),
                 _ => "エラー終了".to_string(),
@@ -3492,6 +3667,7 @@ mod tests {
             specs: String::new(),
             gpu_pci_bus: "01".to_string(),
             model_label: "h3".to_string(),
+            initial_active_take_id: None,
             created_at: 1_700_000_000,
             started_at,
             started_instant,
@@ -3531,5 +3707,233 @@ mod tests {
         assert!(jv.get("started_at").is_none());
         assert_eq!(jv.get_f64("elapsed_sec"), Some(0.0));
         assert_eq!(jv.get_u64("queue_position"), Some(2));
+    }
+
+    #[test]
+    fn a01_late_finish_preserves_manual_adopt_and_normal_gen_adopts() {
+        let tmp_dir = std::env::temp_dir().join(format!("h3_p1_a01_{}", crate::store::make_unique_id("t")));
+        let st = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = st.create_project("A01Test", 1280, 704, 24).unwrap();
+        let cut_id = proj.cuts[0].id.clone();
+
+        let cut0 = proj.cuts[0].clone();
+        let make_take = |tid: &str, status: &str| {
+            let mut t = crate::build_take_from_body(&JsonValue::from_obj(JsonValue::obj()), &cut0);
+            t.id = tid.to_string();
+            t.status = status.to_string();
+            t.video_preview = Some(format!("{}_preview_8bit420.mp4", tid));
+            t
+        };
+
+        // Gen A started while active_take_id was None; user manually adopted Corrected B mid-flight
+        proj.takes.push(make_take("take_gen_a", "running"));
+        proj.takes.push(make_take("take_corr_b", "done"));
+        proj.cuts[0].active_take_id = Some("take_corr_b".to_string());
+        st.save_project(&proj).unwrap();
+
+        let odir = st.outputs_dir(&proj.id).unwrap();
+        fs::create_dir_all(&odir).unwrap();
+        fs::write(odir.join("take_gen_a_preview_8bit420.mp4"), b"valid-video-bytes").unwrap();
+
+        let jm = JobManager::new();
+        {
+            let mut g = jm.jobs.lock().unwrap();
+            let mut js = sample_job("running", Some(Instant::now()), Some(1_700_000_000));
+            js.job_id = "job_a".to_string();
+            js.project_id = proj.id.clone();
+            js.take_id = "take_gen_a".to_string();
+            js.cut_id = cut_id.clone();
+            js.initial_active_take_id = None;
+            g.insert("job_a".to_string(), js);
+        }
+        let store_arc = Arc::new(Mutex::new(st));
+        let mut cfg = AppConfig::load();
+        cfg.ffmpeg_exe = PathBuf::from("__nonexistent_ffmpeg__");
+        jm.finish_job(
+            &store_arc,
+            "job_a",
+            &proj.id,
+            "take_gen_a",
+            "done",
+            None,
+            5.0,
+            &cfg,
+            &odir.join("take_gen_a"),
+        );
+
+        let reloaded = store_arc.lock().unwrap().load_project(&proj.id).unwrap();
+        assert_eq!(reloaded.cuts[0].active_take_id.as_deref(), Some("take_corr_b"));
+        assert_eq!(
+            reloaded.takes.iter().find(|t| t.id == "take_gen_a").unwrap().status,
+            "done"
+        );
+
+        // Normal retake: Gen C starts with initial_active_take_id = Some("take_corr_b"), no manual change -> auto-adopts!
+        {
+            let st_lock = store_arc.lock().unwrap();
+            let mut p2 = st_lock.load_project(&proj.id).unwrap();
+            p2.takes.push(make_take("take_gen_c", "running"));
+            st_lock.save_project(&p2).unwrap();
+        }
+        fs::write(odir.join("take_gen_c_preview_8bit420.mp4"), b"valid-video-bytes-c").unwrap();
+        {
+            let mut g = jm.jobs.lock().unwrap();
+            let mut js = sample_job("running", Some(Instant::now()), Some(1_700_000_000));
+            js.job_id = "job_c".to_string();
+            js.project_id = proj.id.clone();
+            js.take_id = "take_gen_c".to_string();
+            js.cut_id = cut_id.clone();
+            js.initial_active_take_id = Some("take_corr_b".to_string());
+            g.insert("job_c".to_string(), js);
+        }
+        jm.finish_job(
+            &store_arc,
+            "job_c",
+            &proj.id,
+            "take_gen_c",
+            "done",
+            None,
+            6.0,
+            &cfg,
+            &odir.join("take_gen_c"),
+        );
+        let reloaded2 = store_arc.lock().unwrap().load_project(&proj.id).unwrap();
+        assert_eq!(reloaded2.cuts[0].active_take_id.as_deref(), Some("take_gen_c"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn a07_finish_job_rejects_missing_or_zero_byte_output() {
+        let tmp_dir = std::env::temp_dir().join(format!("h3_p1_a07_{}", crate::store::make_unique_id("t")));
+        let st = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = st.create_project("A07Test", 1280, 704, 24).unwrap();
+        let cut_id = proj.cuts[0].id.clone();
+        let mut empty_take = crate::build_take_from_body(&JsonValue::from_obj(JsonValue::obj()), &proj.cuts[0]);
+        empty_take.id = "take_empty".to_string();
+        empty_take.job_id = Some("job_empty".to_string());
+        empty_take.status = "running".to_string();
+        proj.takes.push(empty_take);
+        st.save_project(&proj).unwrap();
+
+        let odir = st.outputs_dir(&proj.id).unwrap();
+        fs::create_dir_all(&odir).unwrap();
+        // Create 0-byte preview file — must NOT count as valid output!
+        fs::write(odir.join("take_empty_preview_8bit420.mp4"), b"").unwrap();
+
+        let jm = JobManager::new();
+        {
+            let mut g = jm.jobs.lock().unwrap();
+            let mut js = sample_job("running", Some(Instant::now()), Some(1_700_000_000));
+            js.job_id = "job_empty".to_string();
+            js.project_id = proj.id.clone();
+            js.take_id = "take_empty".to_string();
+            js.cut_id = cut_id.clone();
+            g.insert("job_empty".to_string(), js);
+        }
+        let store_arc = Arc::new(Mutex::new(st));
+        let cfg = AppConfig::load();
+        jm.finish_job(
+            &store_arc,
+            "job_empty",
+            &proj.id,
+            "take_empty",
+            "done",
+            None,
+            2.0,
+            &cfg,
+            &odir.join("take_empty"),
+        );
+
+        let j_after = jm.jobs.lock().unwrap().get("job_empty").unwrap().status.clone();
+        assert_eq!(j_after, "failed");
+        let reloaded = store_arc.lock().unwrap().load_project(&proj.id).unwrap();
+        assert_eq!(reloaded.takes[0].status, "failed");
+        assert!(reloaded.cuts[0].active_take_id.is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn a08_gpu_key_canonicalization_and_reservation_aware_selection() {
+        assert_eq!(normalize_gpu_key("0000:02:00.0"), "02");
+        assert_eq!(normalize_gpu_key("00000000:af:00.0"), "AF");
+        assert_eq!(normalize_gpu_key("02:00.0"), "02");
+        assert_eq!(normalize_gpu_key("PCI 04:00"), "04");
+        assert_eq!(normalize_gpu_key("2"), "02");
+        assert_eq!(normalize_gpu_key(""), "auto");
+        assert_eq!(normalize_gpu_key("auto"), "auto");
+        assert_eq!(normalize_gpu_key("pc-5070ti@0000:01:00.0"), "pc-5070ti@01");
+
+        let gpus = vec![
+            GpuInfo {
+                device_id: 0,
+                name: "RTX 4090".into(),
+                pci_bus: "02".into(),
+                sm: "8.9".into(),
+                free_gib: 24.0,
+                total_gib: 24.0,
+                util_pct: Some(0),
+                remote_node_id: None,
+                remote_node_name: None,
+                remote_pci_bus: None,
+                online: true,
+            },
+            GpuInfo {
+                device_id: 1,
+                name: "RTX 5090".into(),
+                pci_bus: "04".into(),
+                sm: "12.0".into(),
+                free_gib: 20.0,
+                total_gib: 32.0,
+                util_pct: Some(0),
+                remote_node_id: None,
+                remote_node_name: None,
+                remote_pci_bus: None,
+                online: true,
+            },
+        ];
+        let jm = JobManager::new();
+        // When both idle, picks higher free VRAM ("02")
+        assert_eq!(jm.resolve_best_local_gpu(&gpus).as_deref(), Some("02"));
+        // Once "02" has a running job in Studio (even if util_pct is still 0!), must pick unreserved "04"
+        {
+            let mut g = jm.jobs.lock().unwrap();
+            let mut js = sample_job("running", Some(Instant::now()), Some(1_700_000_000));
+            js.gpu_pci_bus = "0000:02:00.0".into();
+            g.insert("job_busy_02".into(), js);
+        }
+        assert_eq!(jm.resolve_best_local_gpu(&gpus).as_deref(), Some("04"));
+    }
+
+    #[test]
+    fn a09_cancel_popped_queued_job_marks_cancelled_immediately() {
+        let tmp_dir = std::env::temp_dir().join(format!("h3_p2_a09_{}", crate::store::make_unique_id("t")));
+        let st = ProjectStore::new(&tmp_dir).unwrap();
+        let mut proj = st.create_project("A09Test", 1280, 704, 24).unwrap();
+        let mut tk = crate::build_take_from_body(&JsonValue::from_obj(JsonValue::obj()), &proj.cuts[0]);
+        tk.id = "take_popped".into();
+        tk.job_id = Some("job_popped".into());
+        tk.status = "queued".into();
+        proj.takes.push(tk);
+        st.save_project(&proj).unwrap();
+
+        let jm = JobManager::new();
+        {
+            let mut g = jm.jobs.lock().unwrap();
+            let mut js = sample_job("queued", None, None);
+            js.job_id = "job_popped".into();
+            js.project_id = proj.id.clone();
+            js.take_id = "take_popped".into();
+            g.insert("job_popped".into(), js);
+        }
+        let store_arc = Arc::new(Mutex::new(st));
+        let immediate = jm.cancel_job("job_popped", &store_arc).unwrap();
+        assert!(immediate, "popped queued job must cancel immediately");
+        assert_eq!(jm.jobs.lock().unwrap().get("job_popped").unwrap().status, "cancelled");
+        let reloaded = store_arc.lock().unwrap().load_project(&proj.id).unwrap();
+        assert_eq!(reloaded.takes[0].status, "cancelled");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

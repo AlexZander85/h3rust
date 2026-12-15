@@ -38,6 +38,13 @@ pub(crate) struct AppState {
 
 fn main() {
     let cfg = Arc::new(AppConfig::load());
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    // Bind the listening socket BEFORE touching studio_data / remote_jobs so a duplicate launch
+    // fails fast on port conflict without interrupting or wiping an active Studio instance (A06).
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
+        eprintln!("[ERROR] Failed to bind {}: {}", addr, e);
+        std::process::exit(1);
+    });
     let store = ProjectStore::new(&cfg.data_dir).unwrap_or_else(|e| {
         eprintln!("[ERROR] Failed to initialize studio_data: {}", e);
         std::process::exit(1);
@@ -52,12 +59,6 @@ fn main() {
         store: Arc::new(Mutex::new(store)),
         jobs: JobManager::new(),
         mcp: Arc::new(mcp::McpState::new()),
-    });
-
-    let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
-        eprintln!("[ERROR] Failed to bind {}: {}", addr, e);
-        std::process::exit(1);
     });
 
     println!("============================================================================");
@@ -245,11 +246,30 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &state.jobs.queue_snapshot_json());
         }
         ("POST", ["api", "queue", "clear"]) => {
-            let body = parse_body_json(&req).ok();
+            let body = if req.body.is_empty() {
+                JsonValue::from_obj(JsonValue::obj())
+            } else {
+                match parse_body_json(&req) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        send_error(&mut stream, 400, &format!("invalid JSON body: {}", e));
+                        return;
+                    }
+                }
+            };
             let target_gpu = body
-                .as_ref()
-                .and_then(|b| b.get_str("gpu_pci_bus"))
-                .filter(|s| !s.trim().is_empty());
+                .get_str("gpu_pci_bus")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let clear_all = body.get_bool("all").unwrap_or(false);
+            if target_gpu.is_none() && !clear_all {
+                send_error(
+                    &mut stream,
+                    400,
+                    "Specify gpu_pci_bus or set all=true to clear all waiting queues",
+                );
+                return;
+            }
             let cleared = state.jobs.cancel_all_queued(&state.store, target_gpu);
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
@@ -440,31 +460,7 @@ fn handle_get_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
     match st.load_project(pid) {
         Ok(mut p) => {
             p.cuts.sort_by_key(|c| c.number);
-            // Ensure each cut's active_take_id falls back to its latest completed take if unset/missing
-            let mut repaired_cut_ids: Vec<String> = Vec::new();
-            for cut in &mut p.cuts {
-                let valid = cut.active_take_id.as_ref().is_some_and(|aid| {
-                    p.takes.iter().any(|t| t.id == *aid && t.status == "done")
-                });
-                if !valid {
-                    if let Some(latest) = p
-                        .takes
-                        .iter()
-                        .rev()
-                        .find(|t| (t.cut_id == cut.id || t.cut_number == cut.number) && t.status == "done")
-                    {
-                        cut.active_take_id = Some(latest.id.clone());
-                        repaired_cut_ids.push(cut.id.clone());
-                    }
-                }
-            }
-            if !repaired_cut_ids.is_empty() {
-                let now_rep = now_unix_secs();
-                for cid in &repaired_cut_ids {
-                    p.touch_cut_by_id(cid, now_rep);
-                }
-                let _ = st.save_project(&p);
-            }
+            // Strictly read-only: GET must never mutate active_take_id or save_project (A01).
             send_json(stream, 200, &p.to_json());
         }
         Err(e) => send_error(stream, 404, &e),
@@ -953,6 +949,14 @@ fn handle_get_review_summary(stream: &mut TcpStream, pid: &str, req: &HttpReques
 }
 
 fn handle_delete_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
+    if state.jobs.has_active_jobs_for_project(pid) {
+        send_error(
+            stream,
+            409,
+            "実行中またはキュー待機中のジョブがあるプロジェクトは削除できません。先にジョブをキャンセルしてください。",
+        );
+        return;
+    }
     let st = state.store.lock().unwrap();
     match st.delete_project(pid) {
         Ok(()) => {
@@ -1104,8 +1108,32 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
         cut.review_notes = append_revision_line(&cut.review_notes, rn_add, now);
     }
     if let Some(aid_v) = body.get("active_take_id") {
-        cut.active_take_id = aid_v.as_str().map(String::from);
+        let next_aid = aid_v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref aid) = next_aid {
+            let cut_id_check = proj.cuts[cidx].id.clone();
+            let valid_take = proj
+                .takes
+                .iter()
+                .any(|t| t.id == *aid && t.cut_id == cut_id_check && t.status == "done");
+            if !valid_take {
+                send_error(
+                    stream,
+                    400,
+                    &format!(
+                        "active_take_id '{}' はこのカットに属する完了済みテイクではありません",
+                        aid
+                    ),
+                );
+                return;
+            }
+        }
+        proj.cuts[cidx].active_take_id = next_aid;
     }
+    let cut = &mut proj.cuts[cidx];
     if let Some(ls_v) = body.get("link_source") {
         cut.link_source = CutLinkSource::from_json(ls_v);
     }
@@ -1635,8 +1663,8 @@ pub(crate) fn create_uploaded_take_for_cut(
 
     proj.takes.push(take.clone());
     if adopt {
+        // Only update the cut's selected take; do not implicitly alter cut-level sequence adoption (A01).
         proj.cuts[cidx].active_take_id = Some(take_id.clone());
-        proj.cuts[cidx].adopted = true;
     }
     proj.touch_cut(cidx, now);
     proj.last_selected_cut_id = Some(resolved_cut_id);
@@ -1724,11 +1752,21 @@ pub(crate) fn submit_generation_job(
     pid: &str,
     body: &JsonValue,
 ) -> Result<(String, String, String, bool, usize, String, Option<String>), (u16, String)> {
-    let gpu_req = body.get_str("gpu_pci_bus").unwrap_or("");
-    let will_queue = state.jobs.has_active_jobs_on_gpu(gpu_req);
+    let raw_gpu_req = body.get_str("gpu_pci_bus").unwrap_or("");
+    let norm_gpu_req = engine::normalize_gpu_key(raw_gpu_req);
+    let resolved_gpu_bus = if norm_gpu_req == "auto" {
+        let local_gpus = engine::detect_local_gpus(&state.cfg);
+        state
+            .jobs
+            .resolve_best_local_gpu(&local_gpus)
+            .unwrap_or_default()
+    } else {
+        norm_gpu_req
+    };
+    let will_queue = state.jobs.has_active_jobs_on_gpu(&resolved_gpu_bus);
 
     let inv = ModelInventory::scan(&state.cfg);
-    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, project_name) = {
+    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, project_name, initial_active_take_id) = {
         let st = state.store.lock().unwrap();
         let mut proj = st.load_project(pid).map_err(|e| (404, e))?;
 
@@ -1771,6 +1809,9 @@ pub(crate) fn submit_generation_job(
         };
 
         let mut take = build_take_from_body(body, &cut);
+        if !resolved_gpu_bus.is_empty() {
+            take.gpu_pci_bus = resolved_gpu_bus.clone();
+        }
 
         let auto_enhance = body.get_bool("auto_enhance").unwrap_or(false);
         let enhance_style = body.get_str("enhance_style").unwrap_or("h3_enhance").to_string();
@@ -1841,6 +1882,9 @@ pub(crate) fn submit_generation_job(
                     .map(JsonValue::Str)
                     .unwrap_or(JsonValue::Null),
             );
+            if let Some(esk) = body.get_str("enhanced_source_key").filter(|s| !s.is_empty()) {
+                sm.insert("enhanced_source_key".into(), JsonValue::Str(esk.to_string()));
+            }
             sm.insert("param_mode".into(), JsonValue::Str(take.param_mode.clone()));
             sm.insert("priority".into(), JsonValue::Str(take.priority.clone()));
             sm.insert("audio_mode".into(), JsonValue::Str(take.audio_mode.clone()));
@@ -1970,7 +2014,8 @@ pub(crate) fn submit_generation_job(
             prompt_file,
             take_snapshot: take.clone(),
         });
-        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, proj.name.clone())
+        let init_active = cut.active_take_id.clone();
+        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, proj.name.clone(), init_active)
     };
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
@@ -2005,6 +2050,7 @@ pub(crate) fn submit_generation_job(
         specs,
         gpu_pci_bus: take.gpu_pci_bus.clone(),
         model_label: plan.model.clone(),
+        initial_active_take_id,
     };
     match state.jobs.enqueue_generation(
         Arc::clone(&state.cfg),
@@ -2365,6 +2411,9 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
     if let Some(inc) = body.get_bool("include_inserts") {
         opts.include_inserts = inc;
     }
+    if let Some(au) = body.get_bool("allow_unshot") {
+        opts.allow_unshot = au;
+    }
     if let Some(w) = body.get_u64("width") {
         if w >= 64 {
             opts.width_override = Some(w as usize);
@@ -2390,21 +2439,25 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
         }
     }
 
-    let st = state.store.lock().unwrap();
-    let mut proj = match st.load_project(pid) {
-        Ok(p) => p,
-        Err(e) => {
-            send_error(stream, 404, &e);
-            return;
-        }
-    };
-    match media::render_cut_sequence(&state.cfg, &st, &mut proj, start_cut, end_cut, name, &opts) {
+    // A14: Run FFmpeg/ffprobe without holding state.store mutex so concurrent GPU jobs are never blocked
+    match media::render_cut_sequence_unlocked(
+        &state.cfg,
+        &state.store,
+        pid,
+        start_cut,
+        end_cut,
+        name,
+        &opts,
+    ) {
         Ok(rec) => {
             let mut m = JsonValue::obj();
             m.insert("render".into(), rec.to_json());
             send_json(stream, 201, &JsonValue::from_obj(m));
         }
-        Err(e) => send_error(stream, 400, &e),
+        Err(e) => {
+            let code = if e.contains("project not found") { 404 } else { 400 };
+            send_error(stream, code, &e);
+        }
     }
 }
 
@@ -2428,17 +2481,28 @@ fn handle_delete_render(stream: &mut TcpStream, pid: &str, rid: &str, state: &Ap
             return;
         }
     };
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
     proj.renders.retain(|r| {
         if r.id == rid {
-            let _ = fs::remove_file(rdir.join(&r.file_name));
+            files_to_remove.push(rdir.join(&r.file_name));
             false
         } else {
             true
         }
     });
+    if !files_to_remove.is_empty() {
+        proj.touch_project(now_unix_secs());
+    }
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;
+    }
+    for p in files_to_remove {
+        if p.is_file() {
+            if let Err(e) = fs::remove_file(&p) {
+                eprintln!("[WARN] Failed to delete render file {}: {}", p.display(), e);
+            }
+        }
     }
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
@@ -2753,12 +2817,17 @@ pub(crate) fn plan_project_backup_files(
     include_history: bool,
     include_renders: bool,
 ) -> Result<(Vec<u8>, Vec<(String, PathBuf, u64)>, BackupPlanSummary), String> {
-    let (filtered, _, _) = build_filtered_project_for_backup(proj, include_history, include_renders);
-    let proj_json_bytes = filtered.to_json().to_pretty_string().into_bytes();
+    let (mut filtered, _, _) = build_filtered_project_for_backup(proj, include_history, include_renders);
 
     let adir = st.assets_dir(&proj.id)?;
     let odir = st.outputs_dir(&proj.id)?;
     let rdir = st.renders_dir(&proj.id)?;
+
+    // Drop render metadata whose MP4 file is missing on disk so restored JSON stays consistent (A07).
+    if include_renders {
+        filtered.renders.retain(|r| rdir.join(&r.file_name).is_file());
+    }
+    let proj_json_bytes = filtered.to_json().to_pretty_string().into_bytes();
 
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -3550,6 +3619,7 @@ fn handle_remote_submit_job(stream: &mut TcpStream, req: &HttpRequest, state: &A
         ),
         gpu_pci_bus: take.gpu_pci_bus.clone(),
         model_label: plan.model.clone(),
+        initial_active_take_id: None,
     };
 
     match state.jobs.enqueue_generation(
