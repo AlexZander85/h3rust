@@ -139,7 +139,10 @@
     <section class="panel panel-center">
       <section class="card">
         <div class="card-head">
-          <h2 data-i18n="gen_settings_title">生成設定</h2>
+          <div class="gen-head-title">
+            <h2 data-i18n="gen_settings_title">生成設定</h2>
+            <span id="genHeadCorrectedBadge" class="cut-uploaded-badge gen-head-corrected-badge hidden" data-i18n="gen_head_corrected_selected" data-i18n-title="gen_head_corrected_tip" title="クリックで補正動画セクションへスクロール">補正動画を選択中</span>
+          </div>
           <div class="head-actions">
             <button id="btnResetForm" class="btn btn-sm" data-i18n="btn_reset_form">入力をリセット</button>
           </div>
@@ -379,6 +382,47 @@
           </div>
         </div>
 
+        <!-- Corrected Video Section (Inline inside Center Pane, right before Parameter Control) -->
+        <div id="centerCorrectedSection" class="corrected-section">
+          <div class="subhead" data-i18n="gen_tab_corrected">🎬 補正動画（アップロード・プレビュー・採用選択）</div>
+          <div class="corrected-tab-box">
+            <div class="corrected-tab-head">
+              <div class="corrected-cut-info">
+                <strong id="centerCorrectedCutLabel">Cut #0</strong>
+                <span id="centerCorrectedStatusBadge" class="badge badge-muted">補正動画なし</span>
+              </div>
+              <div class="corrected-adopt-picker">
+                <label for="centerAdoptTakeSelect" class="mini-label" data-i18n="center_adopt_take_label">採用動画:</label>
+                <select id="centerAdoptTakeSelect" class="select-xs"></select>
+              </div>
+            </div>
+
+            <div id="uploadTakeDropZone" class="upload-take-dropzone">
+              <span data-i18n="upload_take_drop_hint">📤 補正済み動画（MP4/MOV/WEBM）をここに D&amp;D して選択中カットへ登録</span>
+              <div class="inline-controls" style="margin-left:auto">
+                <label class="btn btn-xs btn-accent" data-i18n-title="btn_upload_take_tip" title="外部で補正・編集した動画を選択中カットへアップロード"><span data-i18n="btn_upload_take_pick">📤 ファイル選択</span><input id="uploadTakeVideoInput" type="file" accept="video/*" class="hidden-file" /></label>
+                <label class="cut-adopt-toggle" data-i18n-title="upload_take_auto_adopt_tip" title="チェックONでアップロードした補正動画をこのカットの採用動画に設定します"><input id="uploadTakeAutoAdopt" type="checkbox" checked /> <span data-i18n="upload_take_auto_adopt">採用</span></label>
+              </div>
+            </div>
+
+            <div id="centerCorrectedPreviewBox" class="corrected-preview-box hidden">
+              <div class="corrected-preview-head">
+                <span id="centerCorrectedMeta" class="badge badge-muted" data-i18n="center_corrected_empty_meta">補正動画未選択</span>
+                <div class="inline-controls">
+                  <button type="button" id="btnCenterCorrectedPopup" class="btn btn-xs btn-accent hidden" data-i18n="btn_popup_play">⛶ ポップアップ</button>
+                </div>
+              </div>
+              <div class="player-wrap corrected-player-wrap">
+                <video id="centerCorrectedVideo" controls playsinline></video>
+                <div id="centerCorrectedPlaceholder" class="player-placeholder" data-i18n="center_corrected_placeholder">このカットに補正動画をアップロードすると、ここでプレビューおよび採用の選択ができます</div>
+              </div>
+              <div id="centerCorrectedDlBar" class="dl-bar hidden"></div>
+            </div>
+
+            <div id="centerCorrectedList" class="corrected-list"></div>
+          </div>
+        </div>
+
         <!-- Auto vs Manual Parameters -->
         <div class="subhead" data-i18n="params_subhead">パラメーター制御（自動最適化 / マニュアル）</div>
         <div class="seg-toggle">
@@ -611,7 +655,7 @@
         </div>
 
         <!-- Generate Action & Live Job Progress -->
-        <div class="action-bar">
+        <div id="genActionBar" class="action-bar">
           <button id="btnGenerate" class="btn btn-primary btn-lg" data-i18n="btn_generate">動画を生成する</button>
           <button id="btnCancelJob" class="btn btn-danger hidden" data-i18n="btn_cancel">キャンセル</button>
         </div>
@@ -678,14 +722,10 @@
             <select id="historyFilterCut" class="select-xs">
               <option value="all" data-i18n="filter_all_cuts">すべてのカット</option>
             </select>
-            <label class="btn btn-xs btn-accent" data-i18n-title="btn_upload_take_tip" title="外部で補正・編集した動画を選択中カットの採用動画としてアップロード"><span data-i18n="btn_upload_take">📤 補正動画アップ</span><input id="uploadTakeVideoInput" type="file" accept="video/*" class="hidden-file" /></label>
             <button id="btnDeleteSelected" class="btn btn-xs btn-danger" data-i18n="btn_delete_selected">選択を削除</button>
           </div>
         </div>
-        <div id="uploadTakeDropZone" class="upload-take-dropzone">
-          <span data-i18n="upload_take_drop_hint">📤 補正済み動画（MP4/MOV/WEBM）をここに D&amp;D して選択中カットへ登録</span>
-          <label class="enh-check-label" style="margin-left:auto"><input id="uploadTakeAutoAdopt" type="checkbox" checked /> <span data-i18n="upload_take_auto_adopt">即採用</span></label>
-        </div>
+        <div id="historyCorrectedStatus" class="history-corrected-status"></div>
         <div id="historyList" class="history-list"></div>
       </section>
     </section>

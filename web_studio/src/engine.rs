@@ -1420,6 +1420,7 @@ pub fn resolve_generation_plan(
 
 #[derive(Debug, Clone)]
 pub struct JobMeta {
+    pub project_name: String,
     pub cut_id: String,
     pub cut_number: i32,
     pub cut_name: String,
@@ -1434,6 +1435,7 @@ pub struct JobMeta {
 pub struct JobState {
     pub job_id: String,
     pub project_id: String,
+    pub project_name: String,
     pub take_id: String,
     pub cut_id: String,
     pub cut_number: i32,
@@ -1444,6 +1446,8 @@ pub struct JobState {
     pub gpu_pci_bus: String,
     pub model_label: String,
     pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub started_instant: Option<Instant>,
     pub status: String, // queued | running | done | failed | cancelled
     pub phase: String,
     pub progress_pct: u32,
@@ -1454,14 +1458,27 @@ pub struct JobState {
 }
 
 impl JobState {
+    pub fn effective_elapsed_sec(&self) -> f64 {
+        if self.status == "running" {
+            if let Some(t0) = self.started_instant {
+                return t0.elapsed().as_secs_f64();
+            }
+        }
+        self.elapsed_sec
+    }
+
     pub fn to_json(&self) -> JsonValue {
         self.to_json_with_opts(true, None)
     }
 
     pub fn to_json_with_opts(&self, include_logs: bool, queue_position: Option<usize>) -> JsonValue {
+        let eff_elapsed = self.effective_elapsed_sec();
         let mut m = JsonValue::obj();
         m.insert("job_id".into(), JsonValue::Str(self.job_id.clone()));
         m.insert("project_id".into(), JsonValue::Str(self.project_id.clone()));
+        if !self.project_name.is_empty() {
+            m.insert("project_name".into(), JsonValue::Str(self.project_name.clone()));
+        }
         m.insert("take_id".into(), JsonValue::Str(self.take_id.clone()));
         m.insert("cut_id".into(), JsonValue::Str(self.cut_id.clone()));
         m.insert("cut_number".into(), JsonValue::Number(self.cut_number as f64));
@@ -1472,10 +1489,13 @@ impl JobState {
         m.insert("gpu_pci_bus".into(), JsonValue::Str(self.gpu_pci_bus.clone()));
         m.insert("model_label".into(), JsonValue::Str(self.model_label.clone()));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        if let Some(sa) = self.started_at {
+            m.insert("started_at".into(), JsonValue::Number(sa as f64));
+        }
         m.insert("status".into(), JsonValue::Str(self.status.clone()));
         m.insert("phase".into(), JsonValue::Str(self.phase.clone()));
         m.insert("progress_pct".into(), JsonValue::Number(self.progress_pct as f64));
-        m.insert("elapsed_sec".into(), JsonValue::Number((self.elapsed_sec * 10.0).round() / 10.0));
+        m.insert("elapsed_sec".into(), JsonValue::Number((eff_elapsed * 10.0).round() / 10.0));
         if let Some(pos) = queue_position {
             m.insert("queue_position".into(), JsonValue::Number(pos as f64));
         } else {
@@ -1765,6 +1785,7 @@ impl JobManager {
             };
 
             // Skip if cancelled while waiting in the queue
+            let started_t0 = Instant::now();
             {
                 let mut guard = self.jobs.lock().unwrap();
                 let Some(job) = guard.get_mut(&task.job_id) else {
@@ -1774,6 +1795,9 @@ impl JobManager {
                     continue;
                 }
                 job.status = "running".to_string();
+                job.started_at = Some(now_unix_secs());
+                job.started_instant = Some(started_t0);
+                job.elapsed_sec = 0.0;
                 job.progress_pct = 2;
                 job.phase = if task.keep_model {
                     "常駐ワーカーへジョブ送信中...".to_string()
@@ -1796,12 +1820,11 @@ impl JobManager {
                 }
             }
 
-            self.execute_task(&lane, &task);
+            self.execute_task(&lane, &task, started_t0);
         }
     }
 
-    fn execute_task(self: &Arc<Self>, lane: &GpuLane, task: &QueuedTask) {
-        let t0 = Instant::now();
+    fn execute_task(self: &Arc<Self>, lane: &GpuLane, task: &QueuedTask, t0: Instant) {
         let mut args = task.args.clone();
 
         let mut enhanced_remote_neg: Option<String> = None;
@@ -2767,7 +2790,7 @@ impl JobManager {
                 j.status.clone(),
                 j.phase.clone(),
                 j.progress_pct,
-                j.elapsed_sec,
+                j.effective_elapsed_sec(),
                 j.error.clone(),
             )
         })
@@ -3000,6 +3023,7 @@ impl JobManager {
                 JobState {
                     job_id: job_id.clone(),
                     project_id: project_id.clone(),
+                    project_name: meta.project_name.clone(),
                     take_id: take_id.clone(),
                     cut_id: meta.cut_id.clone(),
                     cut_number: meta.cut_number,
@@ -3010,6 +3034,8 @@ impl JobManager {
                     gpu_pci_bus: gpu_key.clone(),
                     model_label: meta.model_label.clone(),
                     created_at: now_unix_secs(),
+                    started_at: None,
+                    started_instant: None,
                     status: "queued".to_string(),
                     phase: if was_busy {
                         format!("GPU {} キュー待機中...", gpu_key)
@@ -3092,7 +3118,8 @@ impl JobManager {
         m.insert("status".into(), JsonValue::Str(j.status.clone()));
         m.insert("phase".into(), JsonValue::Str(j.phase.clone()));
         m.insert("progress_pct".into(), JsonValue::Number(j.progress_pct as f64));
-        m.insert("elapsed_sec".into(), JsonValue::Number((j.elapsed_sec * 10.0).round() / 10.0));
+        let eff_elapsed = j.effective_elapsed_sec();
+        m.insert("elapsed_sec".into(), JsonValue::Number((eff_elapsed * 10.0).round() / 10.0));
         m.insert(
             "error".into(),
             j.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
@@ -3444,5 +3471,65 @@ impl JobManager {
                 _ => "エラー終了".to_string(),
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(status: &str, started_instant: Option<Instant>, started_at: Option<u64>) -> JobState {
+        JobState {
+            job_id: "job_test_1".to_string(),
+            project_id: "proj_other".to_string(),
+            project_name: "第4話 テスト".to_string(),
+            take_id: "take_1".to_string(),
+            cut_id: "cut_1".to_string(),
+            cut_number: 5,
+            cut_name: "Cut 5".to_string(),
+            prompt_preview: "test".to_string(),
+            summary: String::new(),
+            specs: String::new(),
+            gpu_pci_bus: "01".to_string(),
+            model_label: "h3".to_string(),
+            created_at: 1_700_000_000,
+            started_at,
+            started_instant,
+            status: status.to_string(),
+            phase: "running".to_string(),
+            progress_pct: 10,
+            elapsed_sec: 1.5,
+            logs: Vec::new(),
+            cancel_file: PathBuf::from("cancel.flag"),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn running_job_elapsed_ticks_realtime_and_freezes_when_done() {
+        let past = Instant::now() - Duration::from_secs(12);
+        let mut job = sample_job("running", Some(past), Some(1_700_000_010));
+        let eff = job.effective_elapsed_sec();
+        assert!(eff >= 11.9, "expected live elapsed >= 11.9s, got {}", eff);
+
+        let jv = job.to_json_with_opts(false, None);
+        assert_eq!(jv.get_str("project_name"), Some("第4話 テスト"));
+        assert_eq!(jv.get_u64("started_at"), Some(1_700_000_010));
+        assert!(jv.get_f64("elapsed_sec").unwrap_or(0.0) >= 11.9);
+
+        // Once finished, effective_elapsed_sec freezes to final elapsed_sec
+        job.status = "done".to_string();
+        job.elapsed_sec = 42.3;
+        assert!((job.effective_elapsed_sec() - 42.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn queued_job_omits_started_at_and_uses_zero_elapsed() {
+        let mut job = sample_job("queued", None, None);
+        job.elapsed_sec = 0.0;
+        let jv = job.to_json_with_opts(false, Some(2));
+        assert!(jv.get("started_at").is_none());
+        assert_eq!(jv.get_f64("elapsed_sec"), Some(0.0));
+        assert_eq!(jv.get_u64("queue_position"), Some(2));
     }
 }

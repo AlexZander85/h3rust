@@ -27,8 +27,12 @@ const state = {
   guideVideoTakeId: "",
   cwWindows: [],
   genTab: "standard",
+  centerCorrectedTakeId: null,
   activeJobId: null,
   jobTimer: null,
+  queuePollInFlight: false,
+  queueFetchedAtMs: 0,
+  queueElapsedTimer: null,
   planTimer: null,
   cutSaveTimer: null,
   isApplyingCutForm: false,
@@ -158,6 +162,15 @@ function computeCwWindowSpecs() {
   return wins;
 }
 
+function isUploadedTake(t) {
+  return !!(t && (t.resolved_model === "uploaded" || t.param_mode === "uploaded"));
+}
+
+function getSelectedCutRecord() {
+  if (!state.project || !state.selectedCutId) return null;
+  return (state.project.cuts || []).find((c) => c.id === state.selectedCutId) || null;
+}
+
 function setGenTab(tab) {
   state.genTab = tab === "cw" ? "cw" : "standard";
   document.querySelectorAll(".gen-mode-tab").forEach((b) => {
@@ -168,6 +181,288 @@ function setGenTab(tab) {
   if (state.genTab === "cw") {
     renderCwWindowsEditor();
   }
+}
+
+function clearCenterCorrectedPreview() {
+  state.centerCorrectedTakeId = null;
+  if ($("centerCorrectedPreviewBox")) $("centerCorrectedPreviewBox").classList.add("hidden");
+  const video = $("centerCorrectedVideo");
+  if (video) {
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.removeAttribute("data-src-url");
+      video.load();
+    } catch {}
+    video.classList.remove("visible");
+  }
+  if ($("centerCorrectedPlaceholder")) $("centerCorrectedPlaceholder").classList.remove("hidden");
+  if ($("btnCenterCorrectedPopup")) $("btnCenterCorrectedPopup").classList.add("hidden");
+  if ($("centerCorrectedMeta")) {
+    $("centerCorrectedMeta").textContent = t("center_corrected_empty_meta");
+    $("centerCorrectedMeta").className = "badge badge-muted";
+  }
+  if ($("centerCorrectedDlBar")) {
+    $("centerCorrectedDlBar").classList.add("hidden");
+    $("centerCorrectedDlBar").innerHTML = "";
+  }
+}
+
+function playCenterCorrectedTake(take) {
+  if (!state.project || !take) {
+    clearCenterCorrectedPreview();
+    return;
+  }
+  const srcName = take.video_preview || take.video_master;
+  if (!srcName) {
+    clearCenterCorrectedPreview();
+    return;
+  }
+  state.centerCorrectedTakeId = take.id;
+  if ($("centerCorrectedPreviewBox")) $("centerCorrectedPreviewBox").classList.remove("hidden");
+  const url = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(srcName)}`;
+  const video = $("centerCorrectedVideo");
+  if (video) {
+    if (video.getAttribute("data-src-url") !== url) {
+      video.src = url;
+      video.setAttribute("data-src-url", url);
+    }
+    video.classList.add("visible");
+  }
+  if ($("centerCorrectedPlaceholder")) $("centerCorrectedPlaceholder").classList.add("hidden");
+  if ($("genHeadCorrectedBadge")) {
+    $("genHeadCorrectedBadge").addEventListener("click", () => {
+      if (state.genTab !== "standard") setGenTab("standard");
+      const sec = $("centerCorrectedSection");
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+  if ($("btnCenterCorrectedPopup")) {
+    $("btnCenterCorrectedPopup").classList.remove("hidden");
+    $("btnCenterCorrectedPopup").dataset.takeId = take.id;
+  }
+  const cut = getSelectedCutRecord();
+  const isAdopted = !!(cut && cut.active_take_id === take.id);
+  const label = (take.prompt || "").trim() || `Cut #${take.cut_number}`;
+  if ($("centerCorrectedMeta")) {
+    $("centerCorrectedMeta").textContent = `${isAdopted ? "★ 採用中 · " : ""}${label} (${take.width}×${take.height} · ${take.aligned_frames}f@${take.fps}fps)`;
+    $("centerCorrectedMeta").className = isAdopted ? "badge badge-ok" : "badge badge-accent";
+  }
+  const dlBar = $("centerCorrectedDlBar");
+  if (dlBar) {
+    dlBar.innerHTML = "";
+    dlBar.classList.remove("hidden");
+    if (take.video_preview) {
+      const u = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(take.video_preview)}?download=1&name=${encodeURIComponent(`cut${take.cut_number}_corrected_preview.mp4`)}`;
+      dlBar.innerHTML += `<a class="btn btn-xs btn-accent" href="${u}">⬇ プレビュー (MP4)</a>`;
+    }
+    if (take.video_master) {
+      const u = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(take.video_master)}?download=1&name=${encodeURIComponent(`cut${take.cut_number}_corrected_master.mp4`)}`;
+      dlBar.innerHTML += `<a class="btn btn-xs" href="${u}">⬇ 原本動画</a>`;
+    }
+  }
+  document.querySelectorAll(".corrected-item").forEach((el) => {
+    el.classList.toggle("is-selected", el.dataset.takeId === take.id);
+  });
+}
+
+async function setCutActiveTake(cutId, takeId, toastMsg) {
+  if (!state.project || !cutId) return;
+  try {
+    await api(`/api/projects/${state.project.id}/cuts/${cutId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active_take_id: takeId }),
+    });
+    await loadProject(state.project.id, { preserveForm: true });
+    const cut = getSelectedCutRecord();
+    const selTake = cut ? resolveCutSelectedTake(cut) : null;
+    if (selTake) playTake(selTake);
+    if (toastMsg) showToast(toastMsg, 3500);
+  } catch (e) {
+    showToast(`採用動画の更新失敗: ${e.message}`, 4500);
+  }
+}
+
+function renderCenterCorrectedPanel() {
+  const cut = getSelectedCutRecord();
+  const takes = (state.project && state.project.takes) || [];
+  const cutTakes = cut
+    ? takes.filter((x) => (x.cut_id === cut.id || x.cut_number === cut.number) && x.status === "done" && (x.video_preview || x.video_master)).reverse()
+    : [];
+  const upTakes = cutTakes.filter((x) => isUploadedTake(x));
+  const genTakes = cutTakes.filter((x) => !isUploadedTake(x));
+  const activeTake = cut ? resolveCutSelectedTake(cut) : null;
+  const isUploadedAdopted = isUploadedTake(activeTake);
+
+  // Update center "生成設定" header badge when a corrected video is adopted for the selected cut
+  const headBadge = $("genHeadCorrectedBadge");
+  if (headBadge) {
+    headBadge.classList.toggle("hidden", !isUploadedAdopted);
+  }
+
+  // Update header & adopt selector inside Center Corrected section
+  const cutLbl = $("centerCorrectedCutLabel");
+  if (cutLbl) {
+    cutLbl.textContent = cut ? `#${cut.number} ${cut.name || "Cut " + cut.number}` : "カット未選択";
+  }
+  const stBadge = $("centerCorrectedStatusBadge");
+  if (stBadge) {
+    if (!cut) {
+      stBadge.textContent = "カット未選択";
+      stBadge.className = "badge badge-muted";
+    } else if (isUploadedAdopted) {
+      stBadge.textContent = `補正動画 採用中 (${upTakes.length}本)`;
+      stBadge.className = "badge badge-ok";
+    } else if (upTakes.length > 0) {
+      stBadge.textContent = `補正動画 ${upTakes.length}本（未採用）`;
+      stBadge.className = "badge badge-accent";
+    } else {
+      stBadge.textContent = "補正動画なし";
+      stBadge.className = "badge badge-muted";
+    }
+  }
+
+  const adoptSel = $("centerAdoptTakeSelect");
+  if (adoptSel) {
+    adoptSel.innerHTML = "";
+    if (!cutTakes.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "完了済み動画なし";
+      adoptSel.appendChild(opt);
+      adoptSel.disabled = true;
+    } else {
+      adoptSel.disabled = false;
+      for (const tk of cutTakes) {
+        const opt = document.createElement("option");
+        opt.value = tk.id;
+        const kind = isUploadedTake(tk) ? "[補正動画]" : "[生成動画]";
+        const desc = isUploadedTake(tk)
+          ? (tk.prompt || "").trim() || fmtDate(tk.created_at)
+          : `${fmtDate(tk.created_at)} · ${tk.resolved_model} · seed:${tk.seed}`;
+        opt.textContent = `${kind} ${desc}`;
+        adoptSel.appendChild(opt);
+      }
+      if (activeTake && [...adoptSel.options].some((o) => o.value === activeTake.id)) {
+        adoptSel.value = activeTake.id;
+      }
+    }
+  }
+
+  const listEl = $("centerCorrectedList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+
+  if (!cut) {
+    listEl.innerHTML = `<div class="hint">左ペインでカットを選択してください。</div>`;
+    clearCenterCorrectedPreview();
+    return;
+  }
+
+  if (!upTakes.length) {
+    listEl.innerHTML = "";
+    clearCenterCorrectedPreview();
+    return;
+  }
+
+  for (const tk of upTakes) {
+    const isAct = !!(activeTake && activeTake.id === tk.id);
+    const thumbUrl = tk.thumb
+      ? `/api/projects/${state.project.id}/outputs/${encodeURIComponent(tk.thumb)}`
+      : "";
+    const title = (tk.prompt || "").trim() || `補正動画 (${fmtDate(tk.created_at)})`;
+    const item = document.createElement("div");
+    item.className = "corrected-item" + (isAct ? " is-adopted" : "") + (state.centerCorrectedTakeId === tk.id ? " is-selected" : "");
+    item.dataset.takeId = tk.id;
+    item.innerHTML = `
+      ${thumbUrl ? `<img class="corrected-item-thumb" src="${thumbUrl}" alt="thumb" />` : `<div class="corrected-item-thumb"></div>`}
+      <div class="corrected-item-body">
+        <div class="corrected-item-top">
+          <label class="cut-adopt-toggle" title="${escapeHtml(t("upload_take_auto_adopt_tip"))}">
+            <input type="checkbox" data-cact="adopt" ${isAct ? "checked" : ""} />
+            <span>${escapeHtml(t("cut_adopt_label"))}</span>
+          </label>
+          <span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span>
+          <span class="corrected-item-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        </div>
+        <div class="corrected-item-meta">${fmtDate(tk.created_at)} | ${tk.width}×${tk.height} | ${tk.aligned_frames}f@${tk.fps}fps</div>
+        <div class="corrected-item-actions">
+          <button type="button" class="btn btn-xs" data-cact="preview">▶ プレビュー</button>
+          <button type="button" class="btn btn-xs" data-cact="popup">${escapeHtml(t("btn_popup_play"))}</button>
+          ${isAct ? `<span class="badge badge-ok">🔒 採用中</span>` : `<button type="button" class="btn btn-xs btn-danger" data-cact="del">🗑 削除</button>`}
+        </div>
+      </div>
+    `;
+    item.addEventListener("click", (e) => {
+      if (e.target.closest("button, input, label, a")) return;
+      playCenterCorrectedTake(tk);
+      playTake(tk);
+    });
+    item.querySelector('[data-cact="preview"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      playCenterCorrectedTake(tk);
+      playTake(tk);
+    });
+    item.querySelector('[data-cact="popup"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTakeVideoPopup(tk);
+    });
+    item.querySelector('[data-cact="adopt"]').addEventListener("change", async (e) => {
+      e.stopPropagation();
+      const checked = e.target.checked;
+      if (checked) {
+        await setCutActiveTake(cut.id, tk.id, `Cut #${cut.number} の採用動画を補正動画に変更しました`);
+      } else {
+        const fallback = genTakes[0] || upTakes.find((x) => x.id !== tk.id) || null;
+        if (!fallback) {
+          e.target.checked = true;
+          showToast("このカットには他に切り替え可能な生成動画がありません", 3500);
+          return;
+        }
+        await setCutActiveTake(
+          cut.id,
+          fallback.id,
+          isUploadedTake(fallback)
+            ? `Cut #${cut.number} の採用を別の補正動画へ切り替えました`
+            : `Cut #${cut.number} の採用を生成動画へ戻しました`
+        );
+      }
+    });
+    const delBtn = item.querySelector('[data-cact="del"]');
+    if (delBtn) {
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const ok = await showConfirmDialog({
+          title: "補正動画の削除",
+          message: `補正動画「${title}」を削除しますか？`,
+          detail: "サーバー上の動画ファイルも削除されます。",
+          confirmText: t("dlg_delete_btn"),
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api(`/api/projects/${state.project.id}/takes/delete`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ take_ids: [tk.id] }),
+          });
+          if (state.centerCorrectedTakeId === tk.id) state.centerCorrectedTakeId = null;
+          await loadProject(state.project.id, { preserveForm: true });
+          showToast("補正動画を削除しました", 2500);
+        } catch (err) {
+          showToast(`削除失敗: ${err.message}`, 4500);
+        }
+      });
+    }
+    listEl.appendChild(item);
+  }
+
+  const currentPreview =
+    upTakes.find((x) => x.id === state.centerCorrectedTakeId) ||
+    (isUploadedAdopted ? activeTake : null) ||
+    upTakes[0];
+  playCenterCorrectedTake(currentPreview);
 }
 
 async function uploadFileForCwWindow(winIdx, kind, files) {
@@ -700,12 +995,8 @@ function populateSystemUI() {
 
   if (sys.queue) {
     applyQueueSnapshot(sys.queue, { skipCompletionEvents: true });
-    if (sys.queue.active_count > 0) {
-      ensureQueuePolling();
-    }
-  } else if (sys.running_job_id) {
-    ensureQueuePolling();
   }
+  startQueueBackgroundPolling();
 }
 
 function normalizeGpuKey(bus) {
@@ -1078,13 +1369,16 @@ async function loadProject(projectId, opts = {}) {
   renderRenders();
   renderHistoryFilter();
   renderHistory();
+  renderCenterCorrectedPanel();
   updateRenderRangeDefaults();
+  renderQueueUI();
 
   if (opts.preserveForm && isSameProject) {
     if (state.selectedCutId && !cuts.some((c) => c.id === state.selectedCutId)) {
       state.selectedCutId = null;
     }
     renderCuts();
+    renderCenterCorrectedPanel();
     renderMaterialSlots();
     updateAdjacentKeyframeButtons();
     schedulePlanPreview();
@@ -1160,6 +1454,14 @@ function renderCuts() {
     const reviewBadge = (c.review_notes || "").trim()
       ? `<span class="review-badge" title="指摘事項（取り直し理由）あり">⚠ 指摘</span>`
       : "";
+    const selTake = resolveCutSelectedTake(c);
+    const isUploadedAdopted = !!(
+      selTake &&
+      (selTake.resolved_model === "uploaded" || selTake.param_mode === "uploaded")
+    );
+    const uploadedBadge = isUploadedAdopted
+      ? `<span class="cut-uploaded-badge" title="${escapeHtml(t("cut_uploaded_badge_tip"))}">${escapeHtml(t("cut_uploaded_badge"))}</span>`
+      : "";
     div.innerHTML = `
       <div class="cut-item-top">
         <div class="cut-title-wrap">
@@ -1167,7 +1469,7 @@ function renderCuts() {
             <input type="checkbox" data-act="adopt" ${isAdopted ? "checked" : ""} />
             <span>${escapeHtml(t("cut_adopt_label"))}</span>
           </label>
-          <span class="cut-num-badge">#${c.number}</span>
+          <span class="cut-num-badge">#${c.number}</span>${uploadedBadge}
           <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>${sceneBadge}${reviewBadge}
         </div>
         <div class="cut-actions">
@@ -1742,6 +2044,7 @@ function selectCut(c, opts = {}) {
     }
   }
   renderHistory();
+  renderCenterCorrectedPanel();
 
   if (selTake) {
     playTake(selTake);
@@ -1901,12 +2204,45 @@ function formatTakeModeLabel(t) {
   return map[t.priority] || `自動(${t.priority || "speed"})`;
 }
 
+function renderHistoryCorrectedStatus() {
+  const el = $("historyCorrectedStatus");
+  if (!el) return;
+  if (!state.project) {
+    el.innerHTML = "";
+    el.className = "history-corrected-status";
+    return;
+  }
+  const filterCut = $("historyFilterCut") ? $("historyFilterCut").value : "all";
+  const targetCutId = filterCut !== "all" ? filterCut : state.selectedCutId;
+  const cut = targetCutId ? (state.project.cuts || []).find((c) => c.id === targetCutId) : null;
+  if (!cut) {
+    const allUploaded = (state.project.takes || []).filter((t) => isUploadedTake(t) && t.status === "done");
+    el.className = "history-corrected-status";
+    el.innerHTML = `<span>補正動画（全カット合計）: <strong>${allUploaded.length}本</strong></span>`;
+    return;
+  }
+  const upTakes = (state.project.takes || []).filter(
+    (t) => (t.cut_id === cut.id || t.cut_number === cut.number) && isUploadedTake(t) && t.status === "done"
+  );
+  const activeTake = resolveCutSelectedTake(cut);
+  const isUploadedAdopted = isUploadedTake(activeTake);
+  el.className = "history-corrected-status" + (isUploadedAdopted ? " has-adopted" : "");
+  if (!upTakes.length) {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span>補正動画: なし</span>`;
+  } else if (isUploadedAdopted) {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span><span class="badge badge-ok">採用中</span><span>（${upTakes.length}本登録済み・編集は中央ペイン）</span>`;
+  } else {
+    el.innerHTML = `<span class="cut-num-badge">#${cut.number}</span><span class="cut-uploaded-badge">${escapeHtml(t("cut_uploaded_badge"))}</span><span class="badge badge-muted">未採用</span><span>（${upTakes.length}本登録済み・編集は中央ペイン）</span>`;
+  }
+}
+
 function renderHistory() {
+  renderHistoryCorrectedStatus();
   const list = $("historyList");
   list.innerHTML = "";
   if (!state.project) return;
   const filterCut = $("historyFilterCut").value;
-  let takes = [...state.project.takes].reverse();
+  let takes = [...state.project.takes].reverse().filter((t) => !isUploadedTake(t));
   if (filterCut !== "all") {
     takes = takes.filter((t) => t.cut_id === filterCut);
   }
@@ -1976,7 +2312,6 @@ function renderHistory() {
           <span class="cut-num-badge">#${t.cut_number}</span>
           <span>${escapeHtml(t.cut_name || "Cut " + t.cut_number)}</span>
           <span class="badge ${statusCls}">${escapeHtml(statusLabel)}</span>
-          ${t.resolved_model === "uploaded" || t.param_mode === "uploaded" ? `<span class="badge badge-accent">${escapeHtml(window.t("badge_uploaded"))}</span>` : ""}
           ${adoptedBadge}
           ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<span class="badge badge-accent">${escapeHtml(window.t("badge_enhanced"))}</span>` : ""}
         </div>
@@ -1988,7 +2323,6 @@ function renderHistory() {
           ${t.status === "done" ? `<button class="btn btn-xs" data-act="popup">${escapeHtml(window.t("btn_popup_play"))}</button>` : ""}
           <button class="btn btn-xs" data-act="inspect">${escapeHtml(window.t("btn_inspect_take"))}</button>
           <button class="btn btn-xs" data-act="load">${escapeHtml(window.t("btn_load_take"))}</button>
-          ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">${escapeHtml(window.t("btn_adopt"))}</button>` : ""}
         </div>
       </div>
     `;
@@ -2024,21 +2358,6 @@ function renderHistory() {
       e.stopPropagation();
       requestLoadTakeIntoForm(t);
     });
-    const ab = div.querySelector('[data-act="adopt"]');
-    if (ab) {
-      ab.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        await api(`/api/projects/${state.project.id}/cuts/${t.cut_id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            active_take_id: t.id,
-          }),
-        });
-        await loadProject(state.project.id, { preserveForm: true });
-        showToast(`Cut #${t.cut_number} の採用テイクを変更しました（連続レンダリングに反映）`);
-      });
-    }
     list.appendChild(div);
   }
 }
@@ -3115,6 +3434,116 @@ function syncPriorityCardStyles() {
   });
 }
 
+const QUEUE_POLL_ACTIVE_MS = 1000;
+const QUEUE_POLL_IDLE_MS = 3000;
+const QUEUE_POLL_ERROR_MS = 5000;
+
+function resolveJobProjectName(job) {
+  if (!job) return "";
+  if (job.project_name && String(job.project_name).trim()) {
+    return String(job.project_name).trim();
+  }
+  if (job.project_id === "__remote__") return "Remote";
+  if (job.project_id && Array.isArray(state.projects)) {
+    const found = state.projects.find((p) => p.id === job.project_id);
+    if (found && found.name) return found.name;
+  }
+  if (state.project && job.project_id === state.project.id && state.project.name) {
+    return state.project.name;
+  }
+  return "";
+}
+
+function isOtherProjectJob(job) {
+  if (!job || !job.project_id) return false;
+  if (job.project_id === "__remote__") return true;
+  return !state.project || job.project_id !== state.project.id;
+}
+
+function shortProjName(name, maxLen = 18) {
+  if (!name) return "";
+  return name.length > maxLen ? name.slice(0, maxLen - 1) + "…" : name;
+}
+
+function getLiveElapsedSec(job) {
+  if (!job) return 0;
+  const base = Number(job.elapsed_sec || 0);
+  if (job.status === "running" && state.queueFetchedAtMs > 0) {
+    const delta = Math.max(0, (performance.now() - state.queueFetchedAtMs) / 1000);
+    return base + delta;
+  }
+  return Math.max(0, base);
+}
+
+function formatElapsedSec(sec, opts = {}) {
+  const raw = Math.max(0, Number(sec) || 0);
+  const total = Math.floor(raw);
+  if (total < 60) {
+    return opts.showTenths ? `${raw.toFixed(1)}s` : `${total}s`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function getPrimaryRunningJob() {
+  const q = state.queue || {};
+  const lanes = Array.isArray(q.lanes) ? q.lanes : [];
+  const runningJobs = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
+  const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
+  const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
+  return (selLane && selLane.running) || runningJobs[0] || null;
+}
+
+function updateQueueElapsedDisplays() {
+  const q = state.queue || {};
+  const runningJobs = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
+  if (!runningJobs.length) {
+    syncQueueElapsedTicker(false);
+    return;
+  }
+  const primaryRunning = getPrimaryRunningJob();
+  if (primaryRunning) {
+    const elapsedText = formatElapsedSec(getLiveElapsedSec(primaryRunning));
+    const pctEl = $("queuePctText");
+    if (pctEl && !pctEl.classList.contains("hidden")) {
+      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${elapsedText})`;
+    }
+    const jobElapsedEl = $("jobElapsed");
+    if (jobElapsedEl && state.activeJobId === primaryRunning.job_id) {
+      jobElapsedEl.textContent = elapsedText;
+    }
+  }
+  const byId = new Map(runningJobs.map((j) => [j.job_id, j]));
+  document.querySelectorAll("[data-live-elapsed-jid]").forEach((el) => {
+    const job = byId.get(el.dataset.liveElapsedJid);
+    if (job) {
+      el.textContent = formatElapsedSec(getLiveElapsedSec(job));
+    }
+  });
+}
+
+function syncQueueElapsedTicker(hasRunning) {
+  if (hasRunning) {
+    if (!state.queueElapsedTimer) {
+      state.queueElapsedTimer = setInterval(updateQueueElapsedDisplays, 250);
+    }
+  } else if (state.queueElapsedTimer) {
+    clearInterval(state.queueElapsedTimer);
+    state.queueElapsedTimer = null;
+  }
+}
+
 function renderQueueUI() {
   const q = state.queue || {
     lanes: [],
@@ -3145,6 +3574,8 @@ function renderQueueUI() {
     runningJobs[0] ||
     null;
 
+  syncQueueElapsedTicker(runningJobs.length > 0);
+
   const bar = $("queueBar");
   const dot = $("queueDot");
   const curLbl = $("queueCurrentLabel");
@@ -3162,9 +3593,12 @@ function renderQueueUI() {
       dot.className = "queue-dot running";
       const gpuTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)}] `;
       const multiPrefix = runningCount > 1 ? `(${runningCount} GPU 並列) ` : "";
+      const projName = resolveJobProjectName(primaryRunning);
+      const projPrefix = isOtherProjectJob(primaryRunning) && projName ? `[${shortProjName(projName)}] ` : "";
       const cutLabel = `#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}`;
-      curLbl.textContent = `${multiPrefix}${gpuTag}${cutLabel} · ${primaryRunning.phase || t("job_running")}`;
-      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${primaryRunning.elapsed_sec || 0}s)`;
+      curLbl.textContent = `${multiPrefix}${gpuTag}${projPrefix}${cutLabel} · ${primaryRunning.phase || t("job_running")}`;
+      curLbl.title = `${projName ? `[${projName}] ` : ""}${gpuTag}${cutLabel} · ${primaryRunning.phase || ""}`;
+      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${formatElapsedSec(getLiveElapsedSec(primaryRunning))})`;
       pctEl.classList.remove("hidden");
       miniTrack.classList.remove("hidden");
       miniFill.style.width = `${primaryRunning.progress_pct || 0}%`;
@@ -3174,7 +3608,10 @@ function renderQueueUI() {
       bar.classList.add("active");
       dot.className = "queue-dot running";
       const first = queued[0];
-      curLbl.textContent = `[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] #${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
+      const projName = resolveJobProjectName(first);
+      const projPrefix = isOtherProjectJob(first) && projName ? `[${shortProjName(projName)}] ` : "";
+      curLbl.textContent = `[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] ${projPrefix}#${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
+      curLbl.title = `${projName ? `[${projName}] ` : ""}[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] #${first.cut_number} ${first.cut_name || ""}`;
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
@@ -3183,6 +3620,7 @@ function renderQueueUI() {
       bar.classList.remove("active");
       dot.className = "queue-dot idle";
       curLbl.textContent = t("queue_idle");
+      curLbl.title = "";
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
@@ -3218,9 +3656,11 @@ function renderQueueUI() {
     state.activeJobId = primaryRunning.job_id;
     $("jobPanel").classList.remove("hidden");
     $("btnCancelJob").classList.remove("hidden");
-    const cutTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)} · #${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}] `;
+    const pName = resolveJobProjectName(primaryRunning);
+    const pPart = isOtherProjectJob(primaryRunning) && pName ? `${shortProjName(pName)} · ` : "";
+    const cutTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)} · ${pPart}#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}] `;
     $("jobPhase").textContent = cutTag + (primaryRunning.phase || t("job_running"));
-    $("jobElapsed").textContent = `${primaryRunning.elapsed_sec || 0}s`;
+    $("jobElapsed").textContent = formatElapsedSec(getLiveElapsedSec(primaryRunning));
     $("jobProgressBar").style.width = `${primaryRunning.progress_pct || 0}%`;
     const logEl = $("jobLogs");
     const nextLogs = (primaryRunning.logs || []).join("\n");
@@ -3235,9 +3675,11 @@ function renderQueueUI() {
       (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey) ||
       (q.recent || [])[0];
     if (lastFin && !$("jobPanel").classList.contains("hidden")) {
-      const cutTag = `[PCI ${normalizeGpuKey(lastFin.gpu_pci_bus)} · #${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
+      const pName = resolveJobProjectName(lastFin);
+      const pPart = isOtherProjectJob(lastFin) && pName ? `${shortProjName(pName)} · ` : "";
+      const cutTag = `[PCI ${normalizeGpuKey(lastFin.gpu_pci_bus)} · ${pPart}#${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
       $("jobPhase").textContent = cutTag + (lastFin.phase || lastFin.status);
-      $("jobElapsed").textContent = `${lastFin.elapsed_sec || 0}s`;
+      $("jobElapsed").textContent = formatElapsedSec(lastFin.elapsed_sec || 0, { showTenths: true });
       if (lastFin.status === "done") {
         $("jobProgressBar").style.width = "100%";
       } else if (lastFin.progress_pct !== undefined) {
@@ -3256,14 +3698,31 @@ function renderQueueUI() {
     return;
   }
 
-  const jumpToCutIfPresent = (item) => {
-    if (!state.project || item.project_id !== state.project.id) return;
+  const jumpToCutIfPresent = async (item) => {
+    if (!item || !item.project_id || item.project_id === "__remote__") return;
+    closeQueueDropdown();
+    if (!state.project || item.project_id !== state.project.id) {
+      await flushSaveCutSettings();
+      if (!state.projects.some((p) => p.id === item.project_id)) {
+        try {
+          const data = await api("/api/projects");
+          state.projects = data.projects || [];
+          renderProjectOptions();
+        } catch {}
+      }
+      const sel = $("projectSelect");
+      if (sel && [...sel.options].some((o) => o.value === item.project_id)) {
+        sel.value = item.project_id;
+      }
+      state.selectedCutId = null;
+      await loadProject(item.project_id);
+    }
+    if (!state.project) return;
     const found = (state.project.cuts || []).find(
       (c) => c.id === item.cut_id || c.number === item.cut_number
     );
     if (found) {
       selectCut(found);
-      closeQueueDropdown();
     }
   };
 
@@ -3317,11 +3776,15 @@ function renderQueueUI() {
     grp.appendChild(head);
 
     if (lRun) {
+      const runProjName = resolveJobProjectName(lRun);
+      const runOther = isOtherProjectJob(lRun);
+      const runCanJump = lRun.project_id && lRun.project_id !== "__remote__";
       const card = document.createElement("div");
-      card.className = "queue-item is-running";
+      card.className = "queue-item is-running" + (runOther ? " is-other-proj" : "");
       card.innerHTML = `
         <div class="queue-item-top">
-          <div class="queue-item-title" style="cursor:pointer">
+          <div class="queue-item-title" style="cursor:${runCanJump ? "pointer" : "default"}" title="${runCanJump ? escapeHtml((runProjName ? `[${runProjName}] ` : "") + "クリックで該当プロジェクト・カットへ移動") : ""}">
+            ${runProjName ? `<span class="badge queue-proj-badge${runOther ? " is-other-proj" : ""}" title="${escapeHtml(runProjName)}">${escapeHtml(runProjName)}</span>` : ""}
             <span class="cut-num-badge">#${lRun.cut_number}</span>
             <span class="queue-item-cutname">${escapeHtml(lRun.cut_name || "Cut " + lRun.cut_number)}</span>
             <span class="badge badge-accent">${lRun.progress_pct || 0}%</span>
@@ -3330,14 +3793,16 @@ function renderQueueUI() {
         </div>
         <div class="queue-item-phase">
           <span>${escapeHtml(lRun.phase || "")}</span>
-          <span>${lRun.elapsed_sec || 0}s</span>
+          <span data-live-elapsed-jid="${escapeHtml(lRun.job_id)}">${formatElapsedSec(getLiveElapsedSec(lRun))}</span>
         </div>
         <div class="queue-mini-track"><div class="queue-mini-fill" style="width:${lRun.progress_pct || 0}%"></div></div>
         ${lRun.specs ? `<div class="queue-item-meta">${escapeHtml(lRun.specs)}</div>` : ""}
         ${lRun.summary ? `<div class="queue-item-summary">${escapeHtml(lRun.summary)}</div>` : ""}
         ${lRun.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(lRun.prompt_preview)}</div>` : ""}
       `;
-      card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(lRun));
+      if (runCanJump) {
+        card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(lRun));
+      }
       card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
         e.stopPropagation();
         cancelJobById(lRun.job_id);
@@ -3349,12 +3814,16 @@ function renderQueueUI() {
       lQueued.forEach((item, idx) => {
         const pos = item.queue_position || idx + 1;
         const posLabel = pos === 1 ? t("queue_order_next", { pos }) : t("queue_order_n", { pos });
+        const qProjName = resolveJobProjectName(item);
+        const qOther = isOtherProjectJob(item);
+        const qCanJump = item.project_id && item.project_id !== "__remote__";
         const card = document.createElement("div");
-        card.className = "queue-item";
+        card.className = "queue-item" + (qOther ? " is-other-proj" : "");
         card.innerHTML = `
           <div class="queue-item-top">
-            <div class="queue-item-title" style="cursor:pointer">
+            <div class="queue-item-title" style="cursor:${qCanJump ? "pointer" : "default"}" title="${qCanJump ? escapeHtml((qProjName ? `[${qProjName}] ` : "") + "クリックで該当プロジェクト・カットへ移動") : ""}">
               <span class="badge badge-warn">${escapeHtml(posLabel)}</span>
+              ${qProjName ? `<span class="badge queue-proj-badge${qOther ? " is-other-proj" : ""}" title="${escapeHtml(qProjName)}">${escapeHtml(qProjName)}</span>` : ""}
               <span class="cut-num-badge">#${item.cut_number}</span>
               <span class="queue-item-cutname">${escapeHtml(item.cut_name || "Cut " + item.cut_number)}</span>
             </div>
@@ -3364,7 +3833,9 @@ function renderQueueUI() {
           ${item.summary ? `<div class="queue-item-summary">${escapeHtml(item.summary)}</div>` : ""}
           ${item.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(item.prompt_preview)}</div>` : ""}
         `;
-        card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+        if (qCanJump) {
+          card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+        }
         card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
           e.stopPropagation();
           cancelJobById(item.job_id);
@@ -3393,6 +3864,7 @@ async function applyQueueSnapshot(q, opts = {}) {
   if (!q) return;
   const prevTracked = new Map(state.trackedActiveJobs);
   state.queue = q;
+  state.queueFetchedAtMs = performance.now();
   updateWorkerResidencyUI(q.worker, q.workers);
 
   const nextTracked = new Map();
@@ -3420,7 +3892,25 @@ async function applyQueueSnapshot(q, opts = {}) {
       finishedIds.push(jid);
     }
   }
-  if (!finishedIds.length) return;
+
+  // Also detect externally started jobs (e.g., via MCP / another tab) for the currently viewed project
+  let startedInCurProj = false;
+  if (state.project) {
+    for (const [jid, job] of nextTracked.entries()) {
+      const prev = prevTracked.get(jid);
+      if (job.project_id === state.project.id && (!prev || prev.status !== job.status)) {
+        startedInCurProj = true;
+        break;
+      }
+    }
+  }
+
+  if (!finishedIds.length) {
+    if (startedInCurProj && state.project) {
+      await loadProject(state.project.id, { preserveForm: true });
+    }
+    return;
+  }
 
   const recentMap = new Map((q.recent || []).map((r) => [r.job_id, r]));
   let refreshedProj = false;
@@ -3441,7 +3931,9 @@ async function applyQueueSnapshot(q, opts = {}) {
   for (const jid of finishedIds) {
     const fin = recentMap.get(jid) || prevTracked.get(jid);
     if (!fin) continue;
-    const cutTag = `Cut #${fin.cut_number}`;
+    const pName = resolveJobProjectName(fin);
+    const pPrefix = isOtherProjectJob(fin) && pName ? `[${shortProjName(pName)}] ` : "";
+    const cutTag = `${pPrefix}Cut #${fin.cut_number}`;
     if (fin.status === "done") {
       if (refreshedProj && state.project && fin.project_id === state.project.id) {
         const take = state.project.takes.find((x) => x.id === fin.take_id);
@@ -3456,7 +3948,7 @@ async function applyQueueSnapshot(q, opts = {}) {
           }
         }
       }
-      showToast(`${cutTag} の生成完了 (${fin.elapsed_sec}秒)`);
+      showToast(`${cutTag} の生成完了 (${formatElapsedSec(fin.elapsed_sec || 0, { showTenths: true })})`);
     } else if (fin.status === "cancelled") {
       showToast(`${cutTag} をキャンセルしました`);
     } else if (fin.status === "failed") {
@@ -3508,23 +4000,47 @@ async function clearWaitingQueue(gpuPciBus = null) {
   }
 }
 
+function scheduleNextQueuePoll(delayMs) {
+  if (state.jobTimer) {
+    clearTimeout(state.jobTimer);
+    state.jobTimer = null;
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    return;
+  }
+  state.jobTimer = setTimeout(() => {
+    state.jobTimer = null;
+    refreshQueueNow();
+  }, delayMs);
+}
+
+async function refreshQueueNow(opts = {}) {
+  if (state.queuePollInFlight) return;
+  if (state.jobTimer) {
+    clearTimeout(state.jobTimer);
+    state.jobTimer = null;
+  }
+  state.queuePollInFlight = true;
+  let nextDelay = QUEUE_POLL_IDLE_MS;
+  try {
+    const q = await api("/api/queue");
+    await applyQueueSnapshot(q, opts);
+    nextDelay = q && q.active_count > 0 ? QUEUE_POLL_ACTIVE_MS : QUEUE_POLL_IDLE_MS;
+  } catch {
+    nextDelay = QUEUE_POLL_ERROR_MS;
+  } finally {
+    state.queuePollInFlight = false;
+    scheduleNextQueuePoll(nextDelay);
+  }
+}
+
+function startQueueBackgroundPolling() {
+  const hasActive = !!(state.queue && state.queue.active_count > 0);
+  scheduleNextQueuePoll(hasActive ? QUEUE_POLL_ACTIVE_MS : QUEUE_POLL_IDLE_MS);
+}
+
 function ensureQueuePolling() {
-  if (state.jobTimer) return;
-  const poll = async () => {
-    try {
-      const q = await api("/api/queue");
-      await applyQueueSnapshot(q);
-      if (!q.active_count) {
-        clearInterval(state.jobTimer);
-        state.jobTimer = null;
-      }
-    } catch {
-      clearInterval(state.jobTimer);
-      state.jobTimer = null;
-    }
-  };
-  poll();
-  state.jobTimer = setInterval(poll, 1000);
+  refreshQueueNow();
 }
 
 function findAdjacentCutTake(direction) {
@@ -3995,7 +4511,10 @@ function bindEvents() {
     closeSettingsMenu();
     queueDd.classList.toggle("hidden", !open);
     queueToggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) renderQueueUI();
+    if (open) {
+      renderQueueUI();
+      refreshQueueNow();
+    }
   };
   queueToggleBtn.addEventListener("click", toggleQueueDropdown);
   $("queueBarSummary").addEventListener("click", toggleQueueDropdown);
@@ -4050,6 +4569,23 @@ function bindEvents() {
     await flushSaveCutSettings();
     state.selectedCutId = null;
     await loadProject(e.target.value);
+    renderQueueUI();
+    refreshQueueNow();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state.jobTimer) {
+        clearTimeout(state.jobTimer);
+        state.jobTimer = null;
+      }
+    } else {
+      refreshQueueNow();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (!document.hidden) {
+      refreshQueueNow();
+    }
   });
   window.addEventListener("beforeunload", () => {
     flushSaveCutSettings({ keepalive: true });
@@ -5863,17 +6399,51 @@ function bindEvents() {
       await loadProject(state.project.id, { preserveForm: true });
       if (res && res.take) {
         const freshTake = (state.project.takes || []).find((x) => x.id === res.take.id) || res.take;
-        if (freshTake) playTake(freshTake);
+        if (freshTake) {
+          state.centerCorrectedTakeId = freshTake.id;
+          playCenterCorrectedTake(freshTake);
+          playTake(freshTake);
+        }
       }
+      renderCenterCorrectedPanel();
       showToast(
         autoAdopt
           ? `補正動画「${file.name}」を登録し、採用動画に設定しました`
-          : `補正動画「${file.name}」を履歴へ登録しました`,
+          : `補正動画「${file.name}」を登録しました`,
         4000
       );
     } catch (e) {
       showToast(`補正動画アップロード失敗: ${e.message}`, 5500);
     }
+  }
+  if ($("centerAdoptTakeSelect")) {
+    $("centerAdoptTakeSelect").addEventListener("change", async (e) => {
+      const cut = getSelectedCutRecord();
+      const tid = e.target.value;
+      if (!cut || !tid) return;
+      const tk = (state.project && state.project.takes || []).find((x) => x.id === tid);
+      await setCutActiveTake(
+        cut.id,
+        tid,
+        tk && isUploadedTake(tk)
+          ? `Cut #${cut.number} の採用動画を補正動画へ変更しました`
+          : `Cut #${cut.number} の採用動画を変更しました（連続レンダリングに反映）`
+      );
+    });
+  }
+  if ($("genHeadCorrectedBadge")) {
+    $("genHeadCorrectedBadge").addEventListener("click", () => {
+      if (state.genTab !== "standard") setGenTab("standard");
+      const sec = $("centerCorrectedSection");
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+  if ($("btnCenterCorrectedPopup")) {
+    $("btnCenterCorrectedPopup").addEventListener("click", () => {
+      const tid = $("btnCenterCorrectedPopup").dataset.takeId || state.centerCorrectedTakeId;
+      const tk = (state.project && state.project.takes || []).find((x) => x.id === tid);
+      if (tk) openTakeVideoPopup(tk);
+    });
   }
   if ($("uploadTakeVideoInput")) {
     $("uploadTakeVideoInput").addEventListener("change", async (e) => {

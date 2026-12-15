@@ -1728,7 +1728,7 @@ pub(crate) fn submit_generation_job(
     let will_queue = state.jobs.has_active_jobs_on_gpu(gpu_req);
 
     let inv = ModelInventory::scan(&state.cfg);
-    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec) = {
+    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, project_name) = {
         let st = state.store.lock().unwrap();
         let mut proj = st.load_project(pid).map_err(|e| (404, e))?;
 
@@ -1970,7 +1970,7 @@ pub(crate) fn submit_generation_job(
             prompt_file,
             take_snapshot: take.clone(),
         });
-        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec)
+        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec, proj.name.clone())
     };
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
@@ -1996,6 +1996,7 @@ pub(crate) fn submit_generation_job(
         take.width, take.height, take.aligned_frames, take.fps, take.seed, take.cfg, gpu_label
     );
     let meta = JobMeta {
+        project_name,
         cut_id: take.cut_id.clone(),
         cut_number: take.cut_number,
         cut_name: take.cut_name.clone(),
@@ -3537,6 +3538,7 @@ fn handle_remote_submit_job(stream: &mut TcpStream, req: &HttpRequest, state: &A
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
     let meta = JobMeta {
+        project_name: "Remote".to_string(),
         cut_id: "remote".to_string(),
         cut_number: 0,
         cut_name: "Remote Request".to_string(),

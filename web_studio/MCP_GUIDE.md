@@ -112,7 +112,8 @@
 | `get_queue` | GPU ごとの実行中・待機中・完了報告一覧、または指定 `job_id` の詳細を取得（サーバー再起動後は永続テイクから `job_id` または `take_id` で照会可能。`resolved_by: "job_id" \| "take_id"` を明示し、旧データの未保存 `job_id` は `null` のまま返却） | `gpu_pci_bus`, `job_id` |
 | `cancel_generation` | 指定ジョブのキャンセル、または待機中キューの一括キャンセル | `job_id`, `clear_waiting`, `gpu_pci_bus` |
 
-- キューは `gpu_pci_bus` ごとに独立して動作するため、異なる GPU へ投入したジョブは並列実行されます。
+- キューは全プロジェクト共通で `gpu_pci_bus` ごとに独立して動作するため、異なる GPU へ投入したジョブは並列実行されます。
+- 各ジョブには `project_name`・`started_at`（実行開始時刻）と、実行開始からのリアルタイム経過秒 `elapsed_sec` が返ります。
 
 ### 3-5. 履歴・ダウンロード・連続レンダリング
 
